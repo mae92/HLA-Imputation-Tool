@@ -65,6 +65,26 @@ namespace HLAImputation.Models
 
 
         // =====================================================
+        // Phased and unphased ranking percentages
+        // =====================================================
+
+        // Rank-1 phased diplotype frequency divided by the
+        // sum of the Top-15 phased diplotype frequencies.
+        public double ShareOfTop15PhasedPercent { get; set; }
+
+        // Rank-1 unphased genotype frequency divided by the
+        // sum of the Top-15 unphased genotype frequencies.
+        public double ShareOfTop15UnphasedPercent { get; set; }
+
+        // Contribution of this specific phased diplotype to
+        // the total frequency of its corresponding unphased genotype.
+        public double PhaseShareOfGenotypePercent { get; set; }
+
+        // Contribution of the highest-frequency phased configuration
+        // to the total frequency of the selected unphased genotype.
+        public double LeadingPhaseSharePercent { get; set; }
+
+        // =====================================================
         // Reviewer-requested unphased genotype metrics
         // =====================================================
 

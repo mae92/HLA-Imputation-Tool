@@ -10,6 +10,24 @@ namespace HLAImputation.Services
     {
         private readonly ReferenceStore _store;
 
+        // ===========================================================
+        // UNPHASED GENOTYPE AGGREGATION
+        // ===========================================================
+        //
+        // One accumulator represents one canonical unphased genotype.
+        // Every accepted phased diplotype mapping to the genotype
+        // contributes its frequency to FrequencySum.
+        private sealed class UnphasedGenotypeAccumulator
+        {
+            public string Key { get; set; } = "";
+
+            public double FrequencySum { get; set; }
+
+            public int CompatiblePhasedDiplotypeCount { get; set; }
+
+            public DiplotypeResult? RepresentativeDiplotype { get; set; }
+        }
+
         // Settings driven by GUI
         public int MaxHaplotypes { get; set; } = 1000000;
         public bool MustMatchInput { get; set; } = true;
@@ -82,17 +100,6 @@ namespace HLAImputation.Services
             bool hasEthnicity =
                 !string.IsNullOrWhiteSpace(input.Ethnicity);
 
-
-            // Build the same ordered strategy chain that the
-            // application already uses.
-            //
-            // Ethnicity provided:
-            // ethnicity-specific -> five-ethnicity average
-            // -> highest of any ethnicity
-            //
-            // No ethnicity:
-            // five-ethnicity average -> highest of any ethnicity
-
             var attempts =
                 new List<(string Column, string Label)>();
 
@@ -142,21 +149,13 @@ namespace HLAImputation.Services
                     ));
             }
 
-
             string lastFailureReason =
                 "Imputation failed.";
 
-
-            // Each frequency strategy is attempted separately.
-            //
-            // As soon as one tier produces an acceptable diplotype,
-            // that tier becomes the winning tier. The Top 15 and
-            // unphased frequency are calculated only from that tier.
             foreach (var attempt in attempts)
             {
                 ethnicityStrategyUsed =
                     attempt.Label;
-
 
                 var candidates =
                     _store.QueryTopHaplotypesForColumn(
@@ -166,7 +165,6 @@ namespace HLAImputation.Services
                         topN: MaxHaplotypes,
                         freqCol: attempt.Column);
 
-
                 if (candidates == null ||
                     candidates.Count == 0)
                 {
@@ -175,32 +173,29 @@ namespace HLAImputation.Services
                         attempt.Column +
                         ".";
 
-                    // Try the next ethnicity-frequency tier.
                     continue;
                 }
 
-
-                // The Top-15 pruning logic assumes descending
-                // haplotype-frequency order.
                 candidates =
                     candidates
                         .OrderByDescending(
                             h => h.Frequency)
                         .ToList();
 
-
                 bool singleHaplotypeCandidate =
                     candidates.Count == 1;
 
-
-                var top15 =
-                    FindTopDiplotypesPruned(
+                // This method now produces both:
+                // 1. Top 15 phased diplotypes
+                // 2. Top 15 unphased genotype groups
+                var rankedSet =
+                    FindRankedPhasedAndUnphasedResults(
                         transformed,
                         candidates,
-                        15);
+                        phasedKeep: 15,
+                        unphasedKeep: 15);
 
-
-                if (top15.Count == 0)
+                if (rankedSet.Top15.Count == 0)
                 {
                     lastFailureReason =
                         MustMatchInput
@@ -213,56 +208,66 @@ namespace HLAImputation.Services
                               attempt.Column +
                               ".";
 
-                    // Candidates existed, but they could not produce
-                    // an acceptable diplotype. Try the next tier.
                     continue;
                 }
 
-
-                // FindTopDiplotypesPruned returns records in descending
-                // diplotype-frequency order.
                 var best =
-                    top15[0];
-
+                    rankedSet.Top15[0];
 
                 best.FinalSelection =
                     singleHaplotypeCandidate
                         ? "single haplotype homozygous imputation"
-                        : "highest frequency";
-
+                        : "highest phased diplotype frequency";
 
                 best.EthnicityStrategyUsed =
                     ethnicityStrategyUsed;
 
-                best.FailureReason =
-                    "";
+                best.FailureReason = "";
 
                 best.IsSingleHaplotypeImputation =
                     singleHaplotypeCandidate;
 
-
-                // Enumerate only phase arrangements for the selected
-                // genotype. Do not enumerate every possible pair
-                // among all candidate haplotypes.
-                var compatiblePhases =
-                    FindCompatiblePhasesForSelectedGenotype(
-                        best,
-                        attempt.Column);
-
-
-                return new ImputationCandidateSet
+                // Apply the winning ethnicity strategy to all retained
+                // phased diplotypes.
+                foreach (var diplotype in rankedSet.Top15)
                 {
-                    Best = best,
+                    diplotype.EthnicityStrategyUsed =
+                        ethnicityStrategyUsed;
+                }
 
-                    Top15 = top15,
+                // Apply rank and ethnicity information to the unphased rows.
+                for (int index = 0;
+                     index < rankedSet.Top15Unphased.Count;
+                     index++)
+                {
+                    var genotype =
+                        rankedSet.Top15Unphased[index];
 
-                    CompatiblePhasedAlternatives =
-                        compatiblePhases
-                };
+                    genotype.Rank =
+                        index + 1;
+
+                    genotype.Ethnicity =
+                        transformed.Ethnicity;
+
+                    if (genotype.RepresentativeDiplotype != null)
+                    {
+                        genotype.RepresentativeDiplotype
+                            .EthnicityStrategyUsed =
+                            ethnicityStrategyUsed;
+
+                        genotype.RepresentativeDiplotype
+                            .FinalSelection =
+                            "highest-frequency phase within " +
+                            "ranked unphased genotype";
+                    }
+                }
+
+                rankedSet.Best =
+                    best;
+
+                return rankedSet;
             }
 
-
-            // Every ethnicity-frequency tier failed.
             failureReason =
                 lastFailureReason;
 
@@ -314,96 +319,91 @@ namespace HLAImputation.Services
         }
 
 
-        private List<DiplotypeResult> FindTopDiplotypesPruned(
-    InputRecord input,
-    List<Haplotype> candidates,
-    int keep)
+        private ImputationCandidateSet FindRankedPhasedAndUnphasedResults(
+            InputRecord input,
+            List<Haplotype> candidates,
+            int phasedKeep,
+            int unphasedKeep)
         {
-            // This list never grows beyond "keep" records.
+            var topPhased =
+                new List<DiplotypeResult>(phasedKeep);
+
+            // ===========================================================
+            // COMPLETE NINE-LOCUS UNPHASED GENOTYPE DEFINITION
+            // ===========================================================
             //
-            // For this project, keep = 15.
-            var top =
-                new List<DiplotypeResult>(keep);
+            // Selected loci continue to control:
+            //   - Candidate haplotype identification
+            //   - Input matching
+            //   - Mismatch calculations
+            //
+            // All nine loci define the complete unphased genotype.
+            //
+            // This prevents different complete HLA genotypes from
+            // being combined simply because they match at the
+            // selected input loci.
 
+            string[] requiredLoci =
+            {
+                "A",
+                "B",
+                "C",
+                "DRB1",
+                "DRB345",
+                "DQA1",
+                "DQB1",
+                "DPA1",
+                "DPB1"
+            };
 
-            // In allow-mismatch mode, diplotypes are selected first
-            // by the lowest mismatch count and then by frequency.
+            // Preserve the configured search order while ensuring
+            // each locus appears only once.
+
+            var activeLoci = SearchOrder
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            // Verify that all nine required loci are present.
+
+            if (activeLoci.Count != requiredLoci.Length ||
+                requiredLoci.Any(locus =>
+                    !activeLoci.Contains(
+                        locus,
+                        StringComparer.OrdinalIgnoreCase)))
+            {
+                throw new InvalidOperationException(
+                    "Complete unphased genotype ranking requires " +
+                    "all nine HLA loci in SearchOrder.");
+            }
+
+            var unphasedGroups =
+                new Dictionary<string, UnphasedGenotypeAccumulator>(
+                    StringComparer.OrdinalIgnoreCase);
+
             int bestMismatch =
                 int.MaxValue;
-
 
             int candidateCount =
                 candidates.Count;
 
-
-            for (int i = 0; i < candidateCount; i++)
+            for (int i = 0;
+                 i < candidateCount;
+                 i++)
             {
-                var h1 =
+                Haplotype h1 =
                     candidates[i];
 
-
-                // Because candidates are sorted by descending frequency,
-                // h1 x h1 is the largest possible product remaining
-                // in this outer-loop row.
-                double rowMaximum =
-                    h1.Frequency *
-                    h1.Frequency;
-
-
-                double threshold =
-                    top.Count == keep
-                        ? top[^1].FreqDip
-                        : -1.0;
-
-
-                // Once strict mode has 15 records, no later row can
-                // enter the Top 15 if even its maximum product is
-                // below the current rank-15 product.
-                //
-                // The same is safe in allow-mismatch mode after a
-                // zero-mismatch solution has been reached.
-                if (top.Count == keep &&
-                    (MustMatchInput || bestMismatch == 0) &&
-                    rowMaximum < threshold)
+                for (int j = i;
+                     j < candidateCount;
+                     j++)
                 {
-                    break;
-                }
-
-
-                for (int j = i; j < candidateCount; j++)
-                {
-                    var h2 =
+                    Haplotype h2 =
                         candidates[j];
-
-
-                    double product =
-                        h1.Frequency *
-                        h2.Frequency;
-
-
-                    threshold =
-                        top.Count == keep
-                            ? top[^1].FreqDip
-                            : -1.0;
-
-
-                    // Later h2 records have equal or lower frequency.
-                    // If this product is already below rank 15,
-                    // the remainder of this inner loop cannot enter
-                    // the Top 15.
-                    if (top.Count == keep &&
-                        (MustMatchInput || bestMismatch == 0) &&
-                        product < threshold)
-                    {
-                        break;
-                    }
-
 
                     int mismatchCutoff =
                         MustMatchInput
                             ? 0
                             : bestMismatch;
-
 
                     int mismatch =
                         CalculateMismatchOneField(
@@ -412,7 +412,6 @@ namespace HLAImputation.Services
                             h2,
                             mismatchCutoff);
 
-
                     // Strict mode accepts only zero-mismatch pairs.
                     if (MustMatchInput &&
                         mismatch != 0)
@@ -420,28 +419,24 @@ namespace HLAImputation.Services
                         continue;
                     }
 
-
-                    // In allow-mismatch mode, finding a lower mismatch
-                    // tier invalidates all records retained from the
-                    // previous higher-mismatch tier.
+                    // In allow-mismatch mode, a lower mismatch tier
+                    // replaces all results accumulated from a worse tier.
                     if (!MustMatchInput &&
                         mismatch < bestMismatch)
                     {
                         bestMismatch =
                             mismatch;
 
-                        top.Clear();
+                        topPhased.Clear();
+                        unphasedGroups.Clear();
                     }
 
-
-                    // Do not retain records outside the selected
-                    // minimum-mismatch tier.
+                    // Ignore results outside the selected minimum-mismatch tier.
                     if (!MustMatchInput &&
                         mismatch != bestMismatch)
                     {
                         continue;
                     }
-
 
                     var result =
                         new DiplotypeResult
@@ -468,18 +463,113 @@ namespace HLAImputation.Services
                                 CountInputAlleles(input)
                         };
 
-
+                    // Maintain the independently ranked Top 15 phased results.
                     InsertTop(
-                        top,
+                        topPhased,
                         result,
-                        keep);
+                        phasedKeep);
+
+                    // Convert this accepted phased diplotype into a
+                    // canonical unphased genotype.
+                    string unphasedKey =
+                        BuildUnphasedKey(
+                            result,
+                            activeLoci);
+
+                    if (!unphasedGroups.TryGetValue(
+                            unphasedKey,
+                            out UnphasedGenotypeAccumulator? accumulator))
+                    {
+                        accumulator =
+                            new UnphasedGenotypeAccumulator
+                            {
+                                Key =
+                                    unphasedKey
+                            };
+
+                        unphasedGroups[unphasedKey] =
+                            accumulator;
+                    }
+
+                    // Preserve the existing application formula:
+                    //
+                    // Diplotype frequency =
+                    // haplotype 1 frequency * haplotype 2 frequency
+                    accumulator.FrequencySum += result.FreqDip;
+
+                    accumulator.CompatiblePhasedDiplotypeCount++;
+
+
+                    if (accumulator.RepresentativeDiplotype == null ||
+                        result.FreqDip >
+                        accumulator.RepresentativeDiplotype.FreqDip)
+                    {
+                        accumulator.RepresentativeDiplotype =
+                            result;
+                    }
                 }
             }
 
+            var topUnphasedAccumulators =
+                unphasedGroups.Values
+                    .OrderByDescending(x => x.FrequencySum)
+                    .ThenBy(
+                        x => x.Key,
+                        StringComparer.OrdinalIgnoreCase)
+                    .Take(unphasedKeep)
+                    .ToList();
 
-            return top;
-        }
+            double top15UnphasedFrequencySum =
+                topUnphasedAccumulators.Sum(x => x.FrequencySum);
 
+            var topUnphased = new List<UnphasedGenotypeResult>();
+
+            for (int index = 0;
+                 index < topUnphasedAccumulators.Count;
+                 index++)
+            {
+                var accumulator = topUnphasedAccumulators[index];
+
+                topUnphased.Add(new UnphasedGenotypeResult
+                {
+                    TxID = input.TxID,
+                    Ethnicity = input.Ethnicity,
+                    Rank = index + 1,
+
+                    UnphasedGenotype = accumulator.Key,
+
+                    UnphasedGenotypeFrequency =
+                        accumulator.FrequencySum,
+
+                    CompatiblePhasedDiplotypeCount =
+                        accumulator.CompatiblePhasedDiplotypeCount,
+
+                    PercentOfTop15Unphased =
+                        top15UnphasedFrequencySum > 0
+                            ? accumulator.FrequencySum /
+                              top15UnphasedFrequencySum * 100.0
+                            : 0.0,
+
+                    RepresentativeDiplotype =
+                        accumulator.RepresentativeDiplotype
+                });
+            }
+
+            // Retain only the aggregated frequency for each genotype.
+            // No individual phase lists are retained.
+            var frequencyLookup = unphasedGroups.ToDictionary(
+                x => x.Key,
+                x => x.Value.FrequencySum,
+                StringComparer.OrdinalIgnoreCase);
+
+            return new ImputationCandidateSet
+            {
+                Best = topPhased.FirstOrDefault(),
+                Top15 = topPhased,
+                Top15Unphased = topUnphased,
+                UnphasedFrequencyByKey = frequencyLookup
+            };
+        } // End FindRankedPhasedAndUnphasedResults()
 
         private static void InsertTop(
             List<DiplotypeResult> top,
@@ -517,275 +607,7 @@ namespace HLAImputation.Services
         }
 
 
-        private List<PhasedAlternativeResult>
-    FindCompatiblePhasesForSelectedGenotype(
-        DiplotypeResult selected,
-        string frequencyColumn)
-        {
-            // Only loci enabled in the current imputation run
-            // contribute to the phase-independent genotype.
-            var activeLoci =
-                SearchOrder
-                    .Where(
-                        locus =>
-                            UseLocus.TryGetValue(
-                                locus,
-                                out bool enabled)
-                            &&
-                            enabled)
-                    .ToList();
-
-
-            // Obtain the two selected alleles at every active locus.
-            var allelePairs =
-                activeLoci
-                    .Select(
-                        locus =>
-                            new
-                            {
-                                Locus =
-                                    locus,
-
-                                A =
-                                    selected.H1.Alleles.TryGetValue(
-                                        locus,
-                                        out var allele1)
-                                        ? allele1
-                                        : "",
-
-                                B =
-                                    selected.H2.Alleles.TryGetValue(
-                                        locus,
-                                        out var allele2)
-                                        ? allele2
-                                        : ""
-                            })
-                    .ToList();
-
-
-            int heterozygousLocusCount =
-                allelePairs.Count(
-                    pair =>
-                        !pair.A.Equals(
-                            pair.B,
-                            StringComparison.OrdinalIgnoreCase));
-
-
-            // Swapping every locus simultaneously only swaps the
-            // complete H1 and H2 labels. That is not a distinct phase.
-            //
-            // Fixing the first heterozygous locus removes this duplicate.
-            int freeBits =
-                Math.Max(
-                    0,
-                    heterozygousLocusCount - 1);
-
-
-            // Examples:
-            // 0 or 1 heterozygous loci -> 1 phase
-            // 2 heterozygous loci      -> 2 phases
-            // 5 heterozygous loci      -> 16 phases
-            // 9 heterozygous loci      -> 256 phases
-            long possibleCombinations =
-                1L << freeBits;
-
-
-            var results =
-                new List<PhasedAlternativeResult>();
-
-
-            // Defensive duplicate protection.
-            var seenPairs =
-                new HashSet<string>(
-                    StringComparer.OrdinalIgnoreCase);
-
-
-            string unphasedGenotypeKey =
-                BuildUnphasedKey(
-                    selected,
-                    activeLoci);
-
-
-            string selectedPairKey =
-                CanonicalPairKey(
-                    selected,
-                    activeLoci);
-
-
-            for (
-                long mask = 0;
-                mask < possibleCombinations;
-                mask++)
-            {
-                var haplotype1 =
-                    new Dictionary<string, string>(
-                        StringComparer.OrdinalIgnoreCase);
-
-                var haplotype2 =
-                    new Dictionary<string, string>(
-                        StringComparer.OrdinalIgnoreCase);
-
-
-                int variableBitIndex =
-                    0;
-
-                bool firstHeterozygousLocusFixed =
-                    false;
-
-
-                foreach (var pair in allelePairs)
-                {
-                    bool swapAlleles =
-                        false;
-
-
-                    if (!pair.A.Equals(
-                            pair.B,
-                            StringComparison.OrdinalIgnoreCase))
-                    {
-                        if (!firstHeterozygousLocusFixed)
-                        {
-                            // Fix the first heterozygous locus to
-                            // remove whole-haplotype H1/H2 swaps.
-                            firstHeterozygousLocusFixed =
-                                true;
-                        }
-                        else
-                        {
-                            swapAlleles =
-                                (
-                                    (
-                                        mask >>
-                                        variableBitIndex
-                                    )
-                                    &
-                                    1L
-                                )
-                                ==
-                                1L;
-
-                            variableBitIndex++;
-                        }
-                    }
-
-
-                    haplotype1[pair.Locus] =
-                        swapAlleles
-                            ? pair.B
-                            : pair.A;
-
-
-                    haplotype2[pair.Locus] =
-                        swapAlleles
-                            ? pair.A
-                            : pair.B;
-                }
-
-
-                string haplotype1Text =
-                    HaplotypeText(
-                        haplotype1,
-                        activeLoci);
-
-
-                string haplotype2Text =
-                    HaplotypeText(
-                        haplotype2,
-                        activeLoci);
-
-
-                // Canonical ordering ensures H1/H2 and H2/H1 are
-                // treated as the same complete diplotype.
-                string phasePairKey =
-                    string.Compare(
-                        haplotype1Text,
-                        haplotype2Text,
-                        StringComparison.OrdinalIgnoreCase)
-                    <=
-                    0
-                        ? haplotype1Text +
-                          "||" +
-                          haplotype2Text
-
-                        : haplotype2Text +
-                          "||" +
-                          haplotype1Text;
-
-
-                if (!seenPairs.Add(phasePairKey))
-                {
-                    continue;
-                }
-
-
-                // Perform exact reference lookups using the same
-                // frequency column that produced the rank-1 result.
-                double haplotype1Frequency =
-                    _store.GetExactHaplotypeFrequency(
-                        haplotype1,
-                        activeLoci,
-                        frequencyColumn);
-
-
-                double haplotype2Frequency =
-                    _store.GetExactHaplotypeFrequency(
-                        haplotype2,
-                        activeLoci,
-                        frequencyColumn);
-
-
-                // Both constituent haplotypes must exist in the
-                // reference under the winning frequency column.
-                if (haplotype1Frequency <= 0 ||
-                    haplotype2Frequency <= 0)
-                {
-                    continue;
-                }
-
-
-                results.Add(
-                    new PhasedAlternativeResult
-                    {
-                        TxID =
-                            selected.TxID,
-
-                        UnphasedGenotype =
-                            unphasedGenotypeKey,
-
-                        Haplotype1 =
-                            haplotype1Text,
-
-                        Haplotype2 =
-                            haplotype2Text,
-
-                        Haplotype1Frequency =
-                            haplotype1Frequency,
-
-                        Haplotype2Frequency =
-                            haplotype2Frequency,
-
-                        // Preserve the current application formula.
-                        DiplotypeFrequency =
-                            haplotype1Frequency *
-                            haplotype2Frequency,
-
-                        IsSelectedDiplotype =
-                            phasePairKey.Equals(
-                                selectedPairKey,
-                                StringComparison.OrdinalIgnoreCase)
-                    });
-            }
-
-
-            return results
-                .OrderByDescending(
-                    phase =>
-                        phase.DiplotypeFrequency)
-                .ToList();
-        }
-
-
-        private static string BuildUnphasedKey(
+        public static string BuildUnphasedKey(
             DiplotypeResult diplotype,
             List<string> loci)
         {

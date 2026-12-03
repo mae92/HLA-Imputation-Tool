@@ -38,6 +38,9 @@ namespace HLAImputation
 
         private CancellationTokenSource? _cts;
 
+        // Prevent queued progress updates from modifying final results.
+        private bool _finalResultsReady = false;
+
         private ObservableCollection<ImputedDisplay> _allResults = new();
 
         // Reviewer-requested detailed result collections.
@@ -47,9 +50,13 @@ namespace HLAImputation
         private readonly List<TopDiplotypeExportRow>
             _topDiplotypeRows = new();
 
-        private readonly List<PhasedAlternativeResult>
-            _unphasedRows = new();
+        // Top 15 independently ranked unphased genotype groups.
+        private readonly List<TopUnphasedGenotypeExportRow>
+            _topUnphasedGenotypeRows = new();
 
+        // Rank-1 unphased imputed result for each sample.
+        private readonly List<ImputedDisplay>
+            _unphasedImputedResults = new();
 
         // Reverse molecular-to-antigen converter used for the
         // reviewer-requested antigen-association accuracy metrics.
@@ -80,9 +87,9 @@ namespace HLAImputation
             InitializeComponent();
 
             string baseDir = AppDomain.CurrentDomain.BaseDirectory;
-            
+
             string refCsvPath = System.IO.Path.Combine(baseDir, "Reference", "A-C-B-DRB-DQ-DP_Haplotypes_Dataframe.csv");
-            
+
             if (!System.IO.File.Exists(refCsvPath))
             {
                 MessageBox.Show(
@@ -628,6 +635,10 @@ namespace HLAImputation
 
             ApplyGuiSettingsToEngine();
 
+            // A new run is starting.
+            // Intermediate results may be displayed until finalization.
+            _finalResultsReady = false;
+
             // ===========================================================
             // ✅ FIX 1: Make sure the ResultGrid is bound to the live collection during run
             // (Your old code only displayed results after the run finished.)
@@ -637,7 +648,10 @@ namespace HLAImputation
                 _allResults.Clear();
 
                 _topDiplotypeRows.Clear();
-                _unphasedRows.Clear();
+
+                _topUnphasedGenotypeRows.Clear();
+
+                _unphasedImputedResults.Clear();
 
                 ResultGrid.ItemsSource =
                     _allResults;
@@ -801,6 +815,19 @@ namespace HLAImputation
                                 ? set.TopDiplotypePercentOfTop15
                                 : 0,
 
+                        ShareOfTop15PhasedPercent =
+                            success
+                                ? set.TopDiplotypePercentOfTop15
+                                : 0.0,
+
+                        PhaseShareOfGenotypePercent =
+                            success && res != null
+                                ? GetPhaseSharePercent(
+                                    res,
+                                    set,
+                                    usedMap)
+                                : 0.0,
+
 
                         // Sum of the frequencies of all reference-supported
                         // phase configurations for the selected genotype.
@@ -812,7 +839,7 @@ namespace HLAImputation
 
                         UnphasedCompatibleDiplotypeCount =
                             success
-                                ? set.CompatiblePhasedAlternatives.Count
+                                ? set.UnphasedCompatibleDiplotypeCount
                                 : 0,
 
 
@@ -894,10 +921,15 @@ namespace HLAImputation
                         Dispatcher.BeginInvoke(new Action(() =>
                         {
                             // ✅ Fix 1: actually add results to the bound ObservableCollection
-                            if (flushList != null)
+                            // Only add intermediate results while imputation is running.
+                            // Once final results are ready, ignore queued updates.
+
+                            if (flushList != null && !_finalResultsReady)
                             {
                                 foreach (var item in flushList)
+                                {
                                     _allResults.Add(item);
+                                }
                             }
 
                             if (shouldProgress)
@@ -915,8 +947,18 @@ namespace HLAImputation
                 }
             }, token);
 
-            // collapse to base TxID
+            // ===========================================================
+            // FINALIZE IMPUTATION RESULTS
+            // ===========================================================
+            //
+            // Stop queued UI updates before rebuilding the final
+            // one-result-per-sample collection.
+
+            _finalResultsReady = true;
+
+            // Remove intermediate results.
             _allResults.Clear();
+
             var chosenTransformedByBase = new Dictionary<string, InputRecord>(StringComparer.OrdinalIgnoreCase);
 
             foreach (
@@ -964,13 +1006,52 @@ namespace HLAImputation
                 // =====================================================
                 // TOP 15 ROWS
                 // =====================================================
+                double phasedTop15FrequencySum =
+                    best.Set.Top15.Sum(
+                        x => x.FreqDip);
+
                 int rank =
                     1;
 
-
-                foreach (
-                    var diplotype in best.Set.Top15)
+                foreach (var diplotype in best.Set.Top15)
                 {
+                    // =====================================================
+                    // Calculate this phased diplotype's contribution to
+                    // its corresponding unphased genotype.
+                    // =====================================================
+
+                    // =====================================================
+                    // Calculate this phased diplotype's contribution to
+                    // its corresponding unphased genotype.
+                    // =====================================================
+
+                    // ===========================================================
+                    // PHASE SHARE WITHIN COMPLETE NINE-LOCUS GENOTYPE
+                    // ===========================================================
+                    //
+                    // Calculate the contribution of this phased diplotype
+                    // to its corresponding complete unphased genotype.
+
+                    var activeLoci = _engine.SearchOrder.ToList();
+
+                    string genotypeKey =
+                        ImputationEngine.BuildUnphasedKey(
+                            diplotype,
+                            activeLoci);
+
+                    double genotypeFrequency = 0.0;
+
+                    best.Set.UnphasedFrequencyByKey.TryGetValue(
+                        genotypeKey,
+                        out genotypeFrequency);
+
+                    double phaseShare =
+                        genotypeFrequency > 0.0
+                            ? diplotype.FreqDip /
+                              genotypeFrequency * 100.0
+                            : 0.0;
+
+
                     _topDiplotypeRows.Add(
                         new TopDiplotypeExportRow
                         {
@@ -1002,9 +1083,17 @@ namespace HLAImputation
                             DiplotypeFrequency =
                                 diplotype.FreqDip,
 
-                            TopDiplotypePercentOfTop15 =
-                                best.Set
-                                    .TopDiplotypePercentOfTop15,
+                            // IMPORTANT:
+                            // Calculate the percentage for this diplotype,
+                            // rather than repeating the rank-1 percentage.
+                            PercentOfTop15 =
+                                phasedTop15FrequencySum > 0
+                                    ? diplotype.FreqDip /
+                                      phasedTop15FrequencySum *
+                                      100.0
+                                    : 0.0,
+
+                            PhaseShareOfGenotypePercent = phaseShare,
 
                             MismatchCount =
                                 diplotype.MismatchCount,
@@ -1017,53 +1106,128 @@ namespace HLAImputation
 
 
                 // =====================================================
-                // UNPHASED-GENOTYPE PHASE ALTERNATIVES
+                // TOP 15 INDEPENDENTLY RANKED UNPHASED GENOTYPES
                 // =====================================================
-                foreach (
-                    var phase in
-                        best.Set.CompatiblePhasedAlternatives)
+                double top15UnphasedFrequencySum =
+                    best.Set.Top15Unphased.Sum(
+                        x => x.UnphasedGenotypeFrequency);
+
+                foreach (var genotype in best.Set.Top15Unphased)
                 {
-                    // Do not mutate the object retained by CandidateSet.
-                    // Create an export copy with the collapsed base TxID.
-                    _unphasedRows.Add(
-                        new PhasedAlternativeResult
+                    DiplotypeResult? representative =
+                        genotype.RepresentativeDiplotype;
+
+                    _topUnphasedGenotypeRows.Add(
+                        new TopUnphasedGenotypeExportRow
                         {
                             TxID =
                                 group.Key,
 
+                            Ethnicity =
+                                best.TransformedInput.Ethnicity,
+
+                            Rank =
+                                genotype.Rank,
+
                             UnphasedGenotype =
-                                phase.UnphasedGenotype,
+                                genotype.UnphasedGenotype,
 
-                            Haplotype1 =
-                                phase.Haplotype1,
+                            UnphasedGenotypeFrequency =
+                                genotype.UnphasedGenotypeFrequency,
 
-                            Haplotype2 =
-                                phase.Haplotype2,
+                            PercentOfTop15 =
+                                top15UnphasedFrequencySum > 0
+                                    ? genotype.UnphasedGenotypeFrequency /
+                                      top15UnphasedFrequencySum *
+                                      100.0
+                                    : 0.0,
 
-                            Haplotype1Frequency =
-                                phase.Haplotype1Frequency,
+                            LeadingPhaseSharePercent =
+                                genotype.LeadingPhaseSharePercent,
 
-                            Haplotype2Frequency =
-                                phase.Haplotype2Frequency,
+                            CompatiblePhasedDiplotypeCount =
+                                genotype.CompatiblePhasedDiplotypeCount,
 
-                            DiplotypeFrequency =
-                                phase.DiplotypeFrequency,
+                            RepresentativeHaplotype1 =
+                                representative == null
+                                    ? ""
+                                    : ImputationEngine.HaplotypeText(
+                                        representative.H1.Alleles,
+                                        _engine.SearchOrder),
 
-                            IsSelectedDiplotype =
-                                phase.IsSelectedDiplotype
+                            RepresentativeHaplotype2 =
+                                representative == null
+                                    ? ""
+                                    : ImputationEngine.HaplotypeText(
+                                        representative.H2.Alleles,
+                                        _engine.SearchOrder),
+
+                            RepresentativeDiplotypeFrequency =
+                                representative?.FreqDip ?? 0.0,
+
+                            MismatchCount =
+                                representative?.MismatchCount ?? 0,
+
+                            EthnicityStrategyUsed =
+                                best.Display
+                                    .EthnicityStrategyUsed
                         });
+
+                }
+
+                // =====================================================
+                // RANK-1 UNPHASED IMPUTED OUTPUT
+                // =====================================================
+                UnphasedGenotypeResult? bestUnphased =
+                    best.Set.BestUnphased;
+
+                DiplotypeResult? unphasedRepresentative =
+                    bestUnphased?.RepresentativeDiplotype;
+
+                if (bestUnphased != null &&
+                    unphasedRepresentative != null)
+                {
+                    _unphasedImputedResults.Add(
+                        BuildUnphasedImputedDisplay(
+                            baseTxId:
+                                group.Key,
+
+                            transformedInput:
+                                best.TransformedInput,
+
+                            representative:
+                                unphasedRepresentative,
+
+                            genotype:
+                                bestUnphased,
+
+                            phasedDisplay:
+                                best.Display));
                 }
             }
 
-            // align transformed inputs to base list for QC (kept as you had it)
+            // ===========================================================
+            // FULLY HARMONIZED INPUT FOR MISMATCH REVIEW
+            // ===========================================================
+            //
+            // Preserve all nine loci for comparison, even when
+            // iterative imputation used fewer loci.
+            //
+            // This does not change the imputation search itself.
+
+            var comparisonUseLocus =
+                _engine.SearchOrder.ToDictionary(
+                    locus => locus,
+                    locus => true,
+                    StringComparer.OrdinalIgnoreCase);
+
             _lastTransformedInputs = _inputData
                 .Select(r =>
-                {
-                    if (chosenTransformedByBase.TryGetValue(r.TxID, out var t))
-                        return t;
-
-                    return _dataCleaning.TransformRecord(r, resolutionMode, convertToGGroup, baseUseLocus);
-                })
+                    _dataCleaning.TransformRecord(
+                        r,
+                        resolutionMode,
+                        convertToGGroup,
+                        comparisonUseLocus))
                 .ToList();
 
             _lastRunSettings["Drb345ReferenceCorrections"] =
@@ -1094,6 +1258,259 @@ namespace HLAImputation
                 $"Imputation complete. " +
                 $"{_allResults.Count(x => x.Success)} of " +
                 $"{_allResults.Count} samples succeeded.";
+        }
+
+        // ===========================================================
+        // PHASE SHARE WITHIN COMPLETE NINE-LOCUS GENOTYPE
+        // ===========================================================
+        //
+        // Calculates the percentage of a complete unphased
+        // genotype's frequency contributed by one phased diplotype.
+        //
+        // The usedMap parameter is retained for compatibility
+        // with existing method calls.
+        //
+        // All nine loci are used for genotype identification.
+
+        private double GetPhaseSharePercent(
+            DiplotypeResult diplotype,
+            ImputationCandidateSet set,
+            Dictionary<string, bool> usedMap)
+        {
+            var activeLoci = _engine.SearchOrder.ToList();
+
+            string genotypeKey =
+                ImputationEngine.BuildUnphasedKey(
+                    diplotype,
+                    activeLoci);
+
+            if (!set.UnphasedFrequencyByKey.TryGetValue(
+                    genotypeKey,
+                    out double genotypeFrequency))
+            {
+                return 0.0;
+            }
+
+            if (genotypeFrequency <= 0.0)
+            {
+                return 0.0;
+            }
+
+            return diplotype.FreqDip /
+                   genotypeFrequency * 100.0;
+        }
+
+        private ImputedDisplay BuildUnphasedImputedDisplay(
+            string baseTxId,
+                InputRecord transformedInput,
+                DiplotypeResult representative,
+                UnphasedGenotypeResult genotype,
+                ImputedDisplay phasedDisplay)
+        {
+            var antigen =
+                _antigenService != null
+                    ? _antigenService.Calculate(
+                        transformedInput,
+                        representative)
+                    : new AntigenAccuracyResult();
+
+            string GetAllele(
+                Haplotype haplotype,
+                string locus)
+            {
+                return haplotype.Alleles.TryGetValue(
+                    locus,
+                    out string? allele)
+                        ? allele
+                        : "";
+            }
+
+            return new ImputedDisplay
+            {
+                TxID =
+                    baseTxId,
+
+                Ethnicity =
+                    transformedInput.Ethnicity,
+
+                Type =
+                    transformedInput.PatType,
+
+                GenesUsed =
+                    phasedDisplay.GenesUsed,
+
+                A1 =
+                    GetAllele(
+                        representative.H1,
+                        "A"),
+
+                A2 =
+                    GetAllele(
+                        representative.H2,
+                        "A"),
+
+                B1 =
+                    GetAllele(
+                        representative.H1,
+                        "B"),
+
+                B2 =
+                    GetAllele(
+                        representative.H2,
+                        "B"),
+
+                C1 =
+                    GetAllele(
+                        representative.H1,
+                        "C"),
+
+                C2 =
+                    GetAllele(
+                        representative.H2,
+                        "C"),
+
+                DRB11 =
+                    GetAllele(
+                        representative.H1,
+                        "DRB1"),
+
+                DRB12 =
+                    GetAllele(
+                        representative.H2,
+                        "DRB1"),
+
+                DRB3451 =
+                    GetAllele(
+                        representative.H1,
+                        "DRB345"),
+
+                DRB3452 =
+                    GetAllele(
+                        representative.H2,
+                        "DRB345"),
+
+                DQB11 =
+                    GetAllele(
+                        representative.H1,
+                        "DQB1"),
+
+                DQB12 =
+                    GetAllele(
+                        representative.H2,
+                        "DQB1"),
+
+                DQA11 =
+                    GetAllele(
+                        representative.H1,
+                        "DQA1"),
+
+                DQA12 =
+                    GetAllele(
+                        representative.H2,
+                        "DQA1"),
+
+                DPB11 =
+                    GetAllele(
+                        representative.H1,
+                        "DPB1"),
+
+                DPB12 =
+                    GetAllele(
+                        representative.H2,
+                        "DPB1"),
+
+                DPA11 =
+                    GetAllele(
+                        representative.H1,
+                        "DPA1"),
+
+                DPA12 =
+                    GetAllele(
+                        representative.H2,
+                        "DPA1"),
+
+                FreqH1 =
+                    representative.FreqH1,
+
+                FreqH2 =
+                    representative.FreqH2,
+
+                FreqDip =
+                    representative.FreqDip,
+
+                // This remains the phased Top-15 sum because the
+                // property already exists in the original display model.
+                // =====================================================
+                // UNPHASED RESULT FREQUENCY AND PERCENTAGE METRICS
+                // =====================================================
+
+                // This legacy property describes the phased Top-15 sum.
+                // Do not copy the phased value into an unphased result.
+                Top15FrequencySum = 0.0,
+
+                // Legacy phased percentage.
+                // Not applicable to this independently ranked result.
+                TopDiplotypePercentOfTop15 = 0.0,
+
+                // Rank-1 unphased genotype's share of the
+                // independently ranked Top-15 unphased genotypes.
+                ShareOfTop15UnphasedPercent =
+                    genotype.PercentOfTop15Unphased,
+
+                // Highest-frequency compatible phase's contribution
+                // to the selected unphased genotype.
+                LeadingPhaseSharePercent =
+                    genotype.LeadingPhaseSharePercent,
+
+                // The displayed allele arrangement is the representative
+                // phased diplotype of this unphased genotype.
+                PhaseShareOfGenotypePercent =
+                    genotype.LeadingPhaseSharePercent,
+
+                // Independently aggregated unphased frequency.
+                UnphasedGenotypeFrequency =
+                    genotype.UnphasedGenotypeFrequency,
+
+                UnphasedCompatibleDiplotypeCount =
+                    genotype.CompatiblePhasedDiplotypeCount,
+
+                AntigenCorrectAllPossible =
+                    antigen.CorrectAllPossible,
+
+                AntigenTotalAllPossible =
+                    antigen.TotalAllPossible,
+
+                AntigenAccuracyAllPossible =
+                    antigen.AccuracyAllPossible,
+
+                AntigenCorrectInputObserved =
+                    antigen.CorrectInputObserved,
+
+                AntigenTotalInputObserved =
+                    antigen.TotalInputObserved,
+
+                AntigenAccuracyInputObserved =
+                    antigen.AccuracyInputObserved,
+
+                Mismatch =
+                    representative.MismatchCount,
+
+                Selection =
+                    "rank-1 unphased genotype; " +
+                    "highest-frequency compatible phase shown",
+
+                EthnicityStrategyUsed =
+                    phasedDisplay.EthnicityStrategyUsed,
+
+                FailureReason =
+                    "",
+
+                Success =
+                    true,
+
+                CleaningSummary =
+                    phasedDisplay.CleaningSummary
+            };
         }
 
         private void Cancel_Click(object sender, RoutedEventArgs e)
@@ -1506,6 +1923,33 @@ namespace HLAImputation
             d["MustMatchInput"] = _engine.MustMatchInput.ToString();
             d["MaxHaplotypes"] = _engine.MaxHaplotypes.ToString();
             d["SearchOrder"] = string.Join(" > ", _engine.SearchOrder);
+
+
+            // ===========================================================
+            // COMPLETE UNPHASED GENOTYPE RANKING DOCUMENTATION
+            // ===========================================================
+
+            d["UnphasedGenotypeDefinition"] =
+                "Complete nine-locus genotype";
+
+            d["UnphasedGenotypeLoci"] =
+                "A,B,C,DRB1,DRB345,DQA1,DQB1,DPA1,DPB1";
+
+            d["UnphasedFrequencyCalculation"] =
+                "Sum of eligible phased diplotype frequency weights " +
+                "sharing identical unordered allele pairs at all nine loci";
+
+            d["UnphasedRankingMethod"] =
+                "Descending aggregated genotype frequency";
+
+            d["UnphasedTopN"] = "15";
+
+            d["PhasedTopN"] = "15";
+
+            d["DiplotypeFrequencyFormula"] =
+                "Haplotype1Frequency * Haplotype2Frequency";
+
+
             d["LociEnabled_UI"] = string.Join(",", baseUseLocus.Where(kv => kv.Value).Select(kv => kv.Key));
             d["WorklistCount"] = worklistCount.ToString();
 
@@ -1670,6 +2114,132 @@ namespace HLAImputation
             ResultGrid.Items.Refresh();
         }
 
+        // ===========================================================
+        // SHARED EXCEL MISMATCH HIGHLIGHTING
+        // ===========================================================
+        //
+        // Uses the SAME comparison logic as MarkLocus.
+        //
+        // Every imputed allele is compared against the cleaned
+        // input at the corresponding locus.
+        //
+        // Missing input alleles are treated as unmatched.
+        // Therefore, imputed alleles at untyped loci appear red.
+
+        private void HighlightExcelMismatches(
+            IXLWorksheet worksheet,
+            IReadOnlyList<ImputedDisplay> results,
+            Dictionary<string, InputRecord> transformedByTx)
+        {
+            var loci = new (string Locus, string P1, string P2)[]
+            {
+        ("A", "A1", "A2"),
+        ("B", "B1", "B2"),
+        ("C", "C1", "C2"),
+        ("DRB1", "DRB11", "DRB12"),
+        ("DRB345", "DRB3451", "DRB3452"),
+        ("DQB1", "DQB11", "DQB12"),
+        ("DQA1", "DQA11", "DQA12"),
+        ("DPB1", "DPB11", "DPB12"),
+        ("DPA1", "DPA11", "DPA12")
+            };
+
+            var columnMap = new Dictionary<string, int>(
+                StringComparer.OrdinalIgnoreCase);
+
+            var lastColumn = worksheet.LastColumnUsed();
+
+            if (lastColumn == null)
+                return;
+
+            // Identify worksheet columns by their headers.
+            for (int col = 1;
+                 col <= lastColumn.ColumnNumber();
+                 col++)
+            {
+                string header = worksheet.Cell(1, col).GetString();
+
+                if (!string.IsNullOrWhiteSpace(header))
+                    columnMap[header] = col;
+            }
+
+            for (int index = 0; index < results.Count; index++)
+            {
+                ImputedDisplay output = results[index];
+
+                if (!transformedByTx.TryGetValue(
+                        output.TxID,
+                        out InputRecord? input))
+                {
+                    continue;
+                }
+
+                int excelRow = index + 2;
+
+                foreach (var locus in loci)
+                {
+                    string[] inputAlleles =
+                        input.Loci.TryGetValue(
+                            locus.Locus,
+                            out string[]? alleles)
+                            ? alleles
+                            : Array.Empty<string>();
+
+                    string input1 =
+                        inputAlleles.Length > 0
+                            ? NormalizeForHighlight(inputAlleles[0])
+                            : "";
+
+                    string input2 =
+                        inputAlleles.Length > 1
+                            ? NormalizeForHighlight(inputAlleles[1])
+                            : "";
+
+                    string output1 =
+                        NormalizeForHighlight(
+                            GetProp(output, locus.P1));
+
+                    string output2 =
+                        NormalizeForHighlight(
+                            GetProp(output, locus.P2));
+
+                    // Exact same duplicate-aware matching strategy
+                    // used by the existing MarkLocus method.
+                    var inputPool = new List<string>(
+                        new[] { input1, input2 }
+                            .Where(x => !string.IsNullOrWhiteSpace(x)));
+
+                    bool mismatch1 =
+                        !TryConsume(inputPool, output1);
+
+                    bool mismatch2 =
+                        !TryConsume(inputPool, output2);
+
+                    if (mismatch1 &&
+                        columnMap.TryGetValue(
+                            locus.P1,
+                            out int column1))
+                    {
+                        var cell = worksheet.Cell(excelRow, column1);
+
+                        cell.Style.Font.FontColor = XLColor.Red;
+                        cell.Style.Font.Bold = true;
+                    }
+
+                    if (mismatch2 &&
+                        columnMap.TryGetValue(
+                            locus.P2,
+                            out int column2))
+                    {
+                        var cell = worksheet.Cell(excelRow, column2);
+
+                        cell.Style.Font.FontColor = XLColor.Red;
+                        cell.Style.Font.Bold = true;
+                    }
+                }
+            }
+        }
+
         private void MarkLocus(string txid, object inRow, object outRow, string p1, string p2)
         {
             string in1 = NormalizeForHighlight(GetProp(inRow, p1));
@@ -1770,6 +2340,159 @@ namespace HLAImputation
         }
 
         // ===========================================================
+        // REMOVE INAPPLICABLE EXCEL RESULT COLUMNS
+        // ===========================================================
+
+        private static void RemoveExcelColumns(
+            IXLWorksheet worksheet,
+            params string[] columnNames)
+        {
+            var lastColumn = worksheet.LastColumnUsed();
+
+            if (lastColumn == null)
+                return;
+
+            var namesToRemove = new HashSet<string>(
+                columnNames,
+                StringComparer.OrdinalIgnoreCase);
+
+            // Delete from right to left so column positions
+            // do not shift before the next deletion.
+            for (int col = lastColumn.ColumnNumber();
+                 col >= 1;
+                 col--)
+            {
+                string header =
+                    worksheet.Cell(1, col).GetString();
+
+                if (namesToRemove.Contains(header))
+                {
+                    worksheet.Column(col).Delete();
+                }
+            }
+        }
+
+
+        // ===========================================================
+        // EXCEL PERCENTAGE FORMATTING
+        // Values are already multiplied by 100.
+        // ===========================================================
+
+        private static void FormatPercentageColumns(
+            IXLWorksheet worksheet)
+        {
+            var lastColumn = worksheet.LastColumnUsed();
+            var lastRow = worksheet.LastRowUsed();
+
+            if (lastColumn == null || lastRow == null)
+                return;
+
+            int lastColumnNumber = lastColumn.ColumnNumber();
+            int lastRowNumber = lastRow.RowNumber();
+
+            if (lastRowNumber < 2)
+                return;
+
+            for (int col = 1; col <= lastColumnNumber; col++)
+            {
+                string header = worksheet.Cell(1, col).GetString();
+
+                bool isPercentage =
+                    header.Equals(
+                        "PercentOfTop15",
+                        StringComparison.OrdinalIgnoreCase) ||
+                    header.Equals(
+                        "TopDiplotypePercentOfTop15",
+                        StringComparison.OrdinalIgnoreCase) ||
+                    header.Equals(
+                        "ShareOfTop15PhasedPercent",
+                        StringComparison.OrdinalIgnoreCase) ||
+                    header.Equals(
+                        "ShareOfTop15UnphasedPercent",
+                        StringComparison.OrdinalIgnoreCase) ||
+                    header.Equals(
+                        "PhaseShareOfGenotypePercent",
+                        StringComparison.OrdinalIgnoreCase) ||
+                    header.Equals(
+                        "LeadingPhaseSharePercent",
+                        StringComparison.OrdinalIgnoreCase);
+
+                if (!isPercentage)
+                    continue;
+
+                worksheet
+                    .Range(2, col, lastRowNumber, col)
+                    .Style.NumberFormat.Format =
+                    "0.00";
+            }
+        }
+
+
+        // ===========================================================
+        // EXCEL FREQUENCY FORMATTING
+        // Scientific notation with four significant figures.
+        // ===========================================================
+
+        private static void FormatFrequencyColumns(
+            IXLWorksheet worksheet)
+        {
+            var lastColumn = worksheet.LastColumnUsed();
+            var lastRow = worksheet.LastRowUsed();
+
+            if (lastColumn == null || lastRow == null)
+                return;
+
+            int lastColumnNumber = lastColumn.ColumnNumber();
+            int lastRowNumber = lastRow.RowNumber();
+
+            if (lastRowNumber < 2)
+                return;
+
+            for (int col = 1; col <= lastColumnNumber; col++)
+            {
+                string header = worksheet.Cell(1, col).GetString();
+
+                bool isFrequency =
+                    header.Equals(
+                        "FreqH1",
+                        StringComparison.OrdinalIgnoreCase) ||
+                    header.Equals(
+                        "FreqH2",
+                        StringComparison.OrdinalIgnoreCase) ||
+                    header.Equals(
+                        "FreqDip",
+                        StringComparison.OrdinalIgnoreCase) ||
+                    header.Equals(
+                        "Top15FrequencySum",
+                        StringComparison.OrdinalIgnoreCase) ||
+                    header.Equals(
+                        "UnphasedGenotypeFrequency",
+                        StringComparison.OrdinalIgnoreCase) ||
+                    header.Equals(
+                        "Haplotype1Frequency",
+                        StringComparison.OrdinalIgnoreCase) ||
+                    header.Equals(
+                        "Haplotype2Frequency",
+                        StringComparison.OrdinalIgnoreCase) ||
+                    header.Equals(
+                        "DiplotypeFrequency",
+                        StringComparison.OrdinalIgnoreCase) ||
+                    header.Equals(
+                        "RepresentativeDiplotypeFrequency",
+                        StringComparison.OrdinalIgnoreCase);
+
+                if (!isFrequency)
+                    continue;
+
+                worksheet
+                    .Range(2, col, lastRowNumber, col)
+                    .Style.NumberFormat.Format =
+                    "0.000E+00";
+            }
+        }
+
+
+        // ===========================================================
         // EXPORT (simple, compiling export so your squiggles go away)
         // ===========================================================
         private void Export_Click(object sender, RoutedEventArgs e)
@@ -1788,12 +2511,45 @@ namespace HLAImputation
 
             if (dlg.ShowDialog() != true) return;
 
-            using var wb = new XLWorkbook();
+            try
+            {
 
-            // ===========================================================
-            // Sheet 1: Raw Input (FULL alleles)
-            // ===========================================================
-            var wsRaw = wb.Worksheets.Add("Raw Input");
+                using var wb = new XLWorkbook();
+
+                // ===========================================================
+                // FINAL RESULTS FOR EXCEL EXPORT
+                // ===========================================================
+
+                // Ensure one phased result per sample.
+                var phasedResults = _allResults
+                    .GroupBy(
+                        x => x.TxID,
+                        StringComparer.OrdinalIgnoreCase)
+                    .Select(g => g.Last())
+                    .ToList();
+
+                // Ensure one unphased result per sample.
+                var unphasedResults = _unphasedImputedResults
+                    .GroupBy(
+                        x => x.TxID,
+                        StringComparer.OrdinalIgnoreCase)
+                    .Select(g => g.Last())
+                    .ToList();
+
+                // Lookup for fully harmonized input.
+                var transformedByTx = _lastTransformedInputs
+                    .GroupBy(
+                        x => x.TxID,
+                        StringComparer.OrdinalIgnoreCase)
+                    .ToDictionary(
+                        g => g.Key,
+                        g => g.First(),
+                        StringComparer.OrdinalIgnoreCase);
+
+                // ===========================================================
+                // Sheet 1: Raw Input (FULL alleles)
+                // ===========================================================
+                var wsRaw = wb.Worksheets.Add("Raw Input");
 
             var rawTable = _rawInputData.Select(r => new
             {
@@ -1836,49 +2592,33 @@ namespace HLAImputation
                 wsInput.Columns().AdjustToContents();
             }
 
-            // ===========================================================
-            // Sheet 3: Imputed Output (includes GenesUsed)
-            // ===========================================================
-            var wsOut = wb.Worksheets.Add("Imputed Output");
-            wsOut.Cell(1, 1).InsertTable(_allResults);
-            wsOut.Columns().AdjustToContents();
 
-            // ===========================================================
-            // Sheet 4: Mismatch Review (red allele text)
-            // ===========================================================
-            var wsMismatch = wb.Worksheets.Add("Mismatch Review");
-            wsMismatch.Cell(1, 1).InsertTable(_allResults);
+                var wsMismatch =
+                    wb.Worksheets.Add("Mismatch Review - Phased");
 
-            // Identify column headers and apply red formatting for allele mismatches
-            int lastCol = wsMismatch.LastColumnUsed().ColumnNumber();
-            int lastRow = (_allResults?.Count ?? 0) + 1;
-
-            for (int row = 2; row <= lastRow; row++)
-            {
-                string txid = wsMismatch.Cell(row, 1).GetString();
-
-                for (int col = 1; col <= lastCol; col++)
+                if (phasedResults.Count > 0)
                 {
-                    string propName = wsMismatch.Cell(1, col).GetString();
+                    wsMismatch
+                        .Cell(1, 1)
+                        .InsertTable(phasedResults);
 
-                    if (IsAlleleProperty(propName))
-                    {
-                        if (IsResultMismatch(txid, propName))
-                        {
-                            var cell = wsMismatch.Cell(row, col);
-                            cell.Style.Font.FontColor = XLColor.Red;
-                            cell.Style.Font.Bold = true;
-                        }
-                    }
+                    HighlightExcelMismatches(
+                        wsMismatch,
+                        phasedResults,
+                        transformedByTx);
                 }
-            }
+                else
+                {
+                    wsMismatch.Cell(1, 1).Value =
+                        "No phased imputation results were available.";
+                }
 
-            wsMismatch.Columns().AdjustToContents();
+                wsMismatch.Columns().AdjustToContents();
 
-            // ===========================================================
-            // Sheet 5: QC Report
-            // ===========================================================
-            var wsQc = wb.Worksheets.Add("QC Report");
+                // ===========================================================
+                // Sheet 5: QC Report
+                // ===========================================================
+                var wsQc = wb.Worksheets.Add("QC Report");
             var qcText = QcReportTextBox.Text ?? "";
             var lines = qcText.Split(new[] { "\r\n", "\n" }, StringSplitOptions.None);
 
@@ -1916,32 +2656,32 @@ namespace HLAImputation
 
             wsSettings.Columns().AdjustToContents();
 
-            // ===========================================================
-            // Sheet 7: Cleaning Audit (per-sample cleaning actions)
-            // ===========================================================
-            var wsAudit = wb.Worksheets.Add("Cleaning Audit");
-            wsAudit.Cell(1, 1).Value = "TxID";
-            wsAudit.Cell(1, 2).Value = "Cleaning Actions Applied";
-            wsAudit.Row(1).Style.Font.Bold = true;
+            //// ===========================================================
+            //// Sheet 7: Cleaning Audit (per-sample cleaning actions)
+            //// ===========================================================
+            //var wsAudit = wb.Worksheets.Add("DRB345 Cleaning Audit");
+            //wsAudit.Cell(1, 1).Value = "TxID";
+            //wsAudit.Cell(1, 2).Value = "Cleaning Actions Applied";
+            //wsAudit.Row(1).Style.Font.Bold = true;
 
-            var auditMap = BuildCleaningAudit();
-            int ar = 2;
-            foreach (var res in _allResults)
-            {
-                var notes = auditMap.TryGetValue(res.TxID, out var list) && list.Count > 0
-                    ? list
-                    : new List<string>();
+            //var auditMap = BuildCleaningAudit();
+            //int ar = 2;
+            //foreach (var res in _allResults)
+            //{
+            //    var notes = auditMap.TryGetValue(res.TxID, out var list) && list.Count > 0
+            //        ? list
+            //        : new List<string>();
 
-                wsAudit.Cell(ar, 1).Value = res.TxID;
-                wsAudit.Cell(ar, 2).Value =
-                    notes.Count > 0 ? string.Join("\n", notes) : "(no cleaning actions)";
-                wsAudit.Cell(ar, 2).Style.Alignment.WrapText = true;
-                ar++;
-            }
-            wsAudit.Cell(ar + 1, 1).Value =
-                $"Samples with ≥1 cleaning action: {_allResults.Count(x => !string.IsNullOrWhiteSpace(x.CleaningSummary))}";
-            wsAudit.Column(1).AdjustToContents();
-            wsAudit.Column(2).Width = 90;
+            //    wsAudit.Cell(ar, 1).Value = res.TxID;
+            //    wsAudit.Cell(ar, 2).Value =
+            //        notes.Count > 0 ? string.Join("\n", notes) : "(no cleaning actions)";
+            //    wsAudit.Cell(ar, 2).Style.Alignment.WrapText = true;
+            //    ar++;
+            //}
+            //wsAudit.Cell(ar + 1, 1).Value =
+            //    $"Samples with ≥1 cleaning action: {_allResults.Count(x => !string.IsNullOrWhiteSpace(x.CleaningSummary))}";
+            //wsAudit.Column(1).AdjustToContents();
+            //wsAudit.Column(2).Width = 90;
 
 
             // ===========================================================
@@ -1950,7 +2690,7 @@ namespace HLAImputation
 
             var wsTop =
                 wb.Worksheets.Add(
-                    "Top 15 Diplotypes");
+                    "Top 15 - Phased");
 
 
             if (_topDiplotypeRows.Count > 0)
@@ -1969,69 +2709,148 @@ namespace HLAImputation
 
             wsTop.Columns().AdjustToContents();
 
-
             // ===========================================================
-            // Sheet 9: Unphased Genotypes
+            // Sheet 9: Top 15 Unphased Genotypes
             // ===========================================================
-
-            var wsUnphased =
+            var wsTopUnphased =
                 wb.Worksheets.Add(
-                    "Unphased Genotypes");
+                    "Top 15 Unphased");
 
-
-            if (_unphasedRows.Count > 0)
+            if (_topUnphasedGenotypeRows.Count > 0)
             {
-                wsUnphased
+                wsTopUnphased
                     .Cell(1, 1)
                     .InsertTable(
-                        _unphasedRows);
+                        _topUnphasedGenotypeRows);
             }
             else
             {
-                wsUnphased.Cell(1, 1).Value =
-                    "No compatible phased alternatives were available.";
+                wsTopUnphased.Cell(1, 1).Value =
+                    "No unphased genotype results were available.";
             }
 
+            wsTopUnphased.Columns().AdjustToContents();
 
-            wsUnphased.Columns().AdjustToContents();
+                // ===========================================================
+                // MISMATCH REVIEW - UNPHASED
+                // ===========================================================
+                //
+                // This worksheet contains the independently selected
+                // rank-1 complete nine-locus unphased genotype.
+                //
+                // It uses the same mismatch comparison as the phased
+                // worksheet.
+                //
+                // Alleles absent from the cleaned input are highlighted
+                // red, including imputed alleles at completely untyped
+                // loci.
 
+                var wsUnphasedMismatch =
+                    wb.Worksheets.Add("Mismatch Review - Unphased");
 
-            // ===========================================================
-            // FINAL WORKSHEET ORDER
-            // ===========================================================
-            //
-            // Desired order:
-            // 6, 5, 1, 2, 3, 4, 7, 8, 9
-            //
-            // Run Settings
-            // QC Report
-            // Raw Input
-            // Transformed Input
-            // Imputed Output
-            // Mismatch Review
-            // Cleaning Audit
-            // Top 15 Diplotypes
-            // Unphased Genotypes
+                if (unphasedResults.Count > 0)
+                {
+                    wsUnphasedMismatch
+                        .Cell(1, 1)
+                        .InsertTable(unphasedResults);
 
-            wb.Worksheet("Run Settings").Position = 1;
-            wb.Worksheet("QC Report").Position = 2;
-            wb.Worksheet("Raw Input").Position = 3;
-            wb.Worksheet("Transformed Input").Position = 4;
-            wb.Worksheet("Imputed Output").Position = 5;
-            wb.Worksheet("Mismatch Review").Position = 6;
-            wb.Worksheet("Top 15 Diplotypes").Position = 7;
-            wb.Worksheet("Unphased Genotypes").Position = 8;
-            wb.Worksheet("Cleaning Audit").Position = 9;
+                    HighlightExcelMismatches(
+                        wsUnphasedMismatch,
+                        unphasedResults,
+                        transformedByTx);
+                }
+                else
+                {
+                    wsUnphasedMismatch.Cell(1, 1).Value =
+                        "No unphased imputation results were available.";
+                }
 
+                wsUnphasedMismatch.Columns().AdjustToContents();
 
-            // Save workbook
-            wb.SaveAs(dlg.FileName);
+                // ===========================================================
+                // REMOVE INAPPLICABLE PERCENTAGE COLUMNS
+                // ===========================================================
+                //
+                // The phased worksheet displays phased ranking and
+                // phase-share percentages.
+                //
+                // The unphased worksheet displays unphased ranking
+                // and leading-phase percentages.
 
-            // ===========================================================
-            // SAVE
-            // ===========================================================
-            wb.SaveAs(dlg.FileName);
-            MessageBox.Show("Export complete.");
+                // Remove unphased-only metrics from phased results.
+
+                RemoveExcelColumns(
+                    wsMismatch,
+                    "ShareOfTop15UnphasedPercent",
+                    "LeadingPhaseSharePercent");
+
+                // Remove phased-only metrics from unphased results.
+
+                RemoveExcelColumns(
+                    wsUnphasedMismatch,
+                    "ShareOfTop15PhasedPercent",
+                    "PhaseShareOfGenotypePercent",
+                    "TopDiplotypePercentOfTop15",
+                    "Top15FrequencySum");
+
+                // ===========================================================
+                // FINAL WORKSHEET ORDER
+                // ===========================================================
+
+                wb.Worksheet("Run Settings").Position = 1;
+
+                wb.Worksheet("QC Report").Position = 2;
+
+                wb.Worksheet("Raw Input").Position = 3;
+
+                wb.Worksheet("Transformed Input").Position = 4;
+
+                wb.Worksheet("Mismatch Review - Phased").Position = 5;
+
+                wb.Worksheet("Mismatch Review - Unphased").Position = 6;
+
+                wb.Worksheet("Top 15 - Phased").Position = 7;
+
+                wb.Worksheet("Top 15 Unphased").Position = 8;
+
+                //wb.Worksheet("DRB345 Cleaning Audit").Position = 9;
+
+                // ===========================================================
+                // APPLY CONSISTENT EXCEL NUMERIC FORMATTING
+                // ===========================================================
+
+                foreach (var worksheet in wb.Worksheets)
+            {
+                FormatFrequencyColumns(worksheet);
+                FormatPercentageColumns(worksheet);
+            }
+
+                // ===========================================================
+                // SAVE
+                // ===========================================================
+                wb.SaveAs(dlg.FileName);
+
+            MessageBox.Show(
+                "Export complete.",
+                "HLA Imputation Tool",
+                MessageBoxButton.OK,
+                MessageBoxImage.Information);
+
+            }
+                catch (Exception ex)
+            {
+                MessageBox.Show(
+                    "Excel export failed.\n\n" +
+                    "Error type:\n" +
+                    ex.GetType().FullName +
+                    "\n\nError message:\n" +
+                    ex.Message +
+                    "\n\nDetailed error:\n" +
+                    ex.ToString(),
+                    "Excel Export Error",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Error);
+            }
         }
     }
 }
