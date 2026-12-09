@@ -34,7 +34,13 @@ namespace HLAImputation
         private readonly Dictionary<string, string> _variantToBaseTx = new(StringComparer.OrdinalIgnoreCase);
 
         private QCService _qcService = new QCService();
+        private string _standardizedQcReport = "";
+
+        private AlleleToSerologyService? _alleleToSerologyService;
+
         private List<InputRecord> _lastTransformedInputs = new();
+        // Full-resolution harmonized input for serological QC only.
+        private List<InputRecord> _serologyQcBaseline = new();
 
         private CancellationTokenSource? _cts;
 
@@ -159,6 +165,30 @@ namespace HLAImputation
             _dataCleaning = new DataCleaning(_gGroupService);
 
             _qcService.GGroupService = _gGroupService;
+
+            string serologyCsvPath = System.IO.Path.Combine(
+                AppDomain.CurrentDomain.BaseDirectory,
+                "Reference",
+                "Allele-to-serology reference 11202026.csv");
+
+            try
+            {
+                _alleleToSerologyService =
+                    new AlleleToSerologyService(serologyCsvPath);
+
+                _qcService.AlleleToSerologyService =
+                    _alleleToSerologyService;
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(
+                    "The allele-to-serology reference could not be loaded.\n\n" +
+                    ex.Message +
+                    "\n\nMolecular QC will remain available.",
+                    "Serology Reference",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Warning);
+            }
 
             InitSearchOrderDropdowns();
 
@@ -399,6 +429,7 @@ namespace HLAImputation
 
             _allResults.Clear();
             _lastTransformedInputs.Clear();
+            _serologyQcBaseline.Clear();
             _lastRunSettings.Clear();
 
             RebuildEffectiveInput();
@@ -1221,6 +1252,14 @@ namespace HLAImputation
                     locus => true,
                     StringComparer.OrdinalIgnoreCase);
 
+            // Build a separate QC baseline at full molecular resolution.
+            // Do not use OneField, TwoField, or optional G-group reduction.
+            // Keep all nine loci enabled for the harmonization pass.
+            _serologyQcBaseline = _inputData
+                .Select(r => _dataCleaning.TransformRecord(
+                    r, "Raw", false, comparisonUseLocus))
+                .ToList();
+
             _lastTransformedInputs = _inputData
                 .Select(r =>
                     _dataCleaning.TransformRecord(
@@ -2010,15 +2049,336 @@ namespace HLAImputation
 
             var resultsSubset = idx.Select(i => _allResults[i]).ToList();
 
+            var serologySubset = (_serologyQcBaseline.Count >= n)
+                ? idx.Select(i => _serologyQcBaseline[i]).ToList()
+                : new List<InputRecord>();
+
+            var unphasedLookup = _unphasedImputedResults
+    .GroupBy(
+        x => x.TxID,
+        StringComparer.OrdinalIgnoreCase)
+    .ToDictionary(
+        x => x.Key,
+        x => new Queue<ImputedDisplay>(x),
+        StringComparer.OrdinalIgnoreCase);
+
+            var unphasedSubset = new List<ImputedDisplay>();
+
+            foreach (var phased in resultsSubset)
+            {
+                if (phased.Success &&
+                    unphasedLookup.TryGetValue(
+                        phased.TxID,
+                        out var queue) &&
+                    queue.Count > 0)
+                {
+                    unphasedSubset.Add(queue.Dequeue());
+                }
+                else
+                {
+                    unphasedSubset.Add(
+                        new ImputedDisplay
+                        {
+                            TxID = phased.TxID,
+                            Success = false
+                        });
+                }
+            }
+
             string qc = _qcService.GenerateQCReport(
                 rawInput: rawSubset,
                 transformedInput: transformedSubset,
-                results: resultsSubset,
-                resolutionMode: GetResolutionMode()
+                phasedResults: resultsSubset,
+                unphasedResults: unphasedSubset,
+                resolutionMode: GetResolutionMode(),
+                serologyBaseline: serologySubset
             );
+            _standardizedQcReport = StandardizeQcReport(qc);
 
-            Dispatcher.Invoke(() => { QcReportTextBox.Text = qc; });
+            Dispatcher.Invoke(() =>
+            {
+                QcReportTextBox.Text =
+                    FormatQcForDisplay(_standardizedQcReport);
+            });
         }
+
+        private string StandardizeQcReport(string report)
+        {
+            var output = new System.Collections.Generic.List<string>();
+
+            string[] lines = report.Split(
+                new[] { "\r\n", "\n" },
+                StringSplitOptions.None);
+
+            string successLine = "";
+            string modificationLine = "";
+
+            bool inGGroup = false;
+            bool skipOldGGroupSummary = false;
+            bool skipTwoFieldNotes = false;
+
+            foreach (string original in lines)
+            {
+                string line = original.Trim();
+
+                if (string.IsNullOrWhiteSpace(line))
+                    continue;
+
+                // Remove decorative separator lines.
+
+                if (line.All(c => c == '='))
+                    continue;
+
+                // Capture run-level statistics.
+
+                if (line.StartsWith(
+                    "Successful:",
+                    StringComparison.OrdinalIgnoreCase))
+                {
+                    successLine = line;
+                    continue;
+                }
+
+                if (line.StartsWith(
+                    "Modified:",
+                    StringComparison.OrdinalIgnoreCase))
+                {
+                    if (string.IsNullOrEmpty(modificationLine))
+                        modificationLine = line;
+
+                    continue;
+                }
+
+                if (line.StartsWith(
+                    "IMPUTATION SUCCESS RATE",
+                    StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (line.StartsWith(
+                    "INPUT MODIFICATION",
+                    StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                // Standardize major section headings.
+
+                if (line.StartsWith(
+                    "ONE-FIELD CONCORDANCE",
+                    StringComparison.OrdinalIgnoreCase))
+                {
+                    inGGroup = false;
+                    skipOldGGroupSummary = false;
+                    skipTwoFieldNotes = false;
+
+                    output.Add("");
+                    output.Add("ONE-FIELD CONCORDANCE");
+                    continue;
+                }
+
+                if (line.StartsWith(
+                    "G-GROUP CONCORDANCE",
+                    StringComparison.OrdinalIgnoreCase))
+                {
+                    inGGroup = true;
+                    skipOldGGroupSummary = false;
+                    skipTwoFieldNotes = false;
+
+                    output.Add("");
+                    output.Add("G-GROUP CONCORDANCE");
+                    output.Add("");
+                    output.Add(
+                        "ALLELE LEVEL CONCORDANCE (BASELINE vs IMPUTED)");
+                    output.Add("Locus\tPhased\tUnphased");
+
+                    continue;
+                }
+
+                if (line.StartsWith(
+                    "STRICT TWO-FIELD CONCORDANCE",
+                    StringComparison.OrdinalIgnoreCase))
+                {
+                    inGGroup = false;
+                    skipOldGGroupSummary = false;
+                    skipTwoFieldNotes = true;
+
+                    output.Add("");
+                    output.Add("TWO-FIELD CONCORDANCE");
+                    continue;
+                }
+
+                if (line.Equals(
+                    "SEROLOGICAL CONCORDANCE",
+                    StringComparison.OrdinalIgnoreCase))
+                {
+                    inGGroup = false;
+                    skipOldGGroupSummary = false;
+                    skipTwoFieldNotes = false;
+
+                    output.Add("");
+                    output.Add("SEROLOGICAL CONCORDANCE");
+                    continue;
+                }
+
+                // Remove the original two-field explanatory notes.
+
+                if (skipTwoFieldNotes &&
+                    (line.StartsWith("NOTE:") ||
+                     line.StartsWith("Those one-field alleles")))
+                {
+                    continue;
+                }
+
+                // Remove the redundant G-group ALL LOCI table.
+
+                if (inGGroup &&
+                    line.StartsWith(
+                        "SAMPLE LEVEL G-GROUP CONCORDANCE " +
+                        "(Exact G-Group Match",
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    skipOldGGroupSummary = true;
+                    continue;
+                }
+
+                if (skipOldGGroupSummary)
+                {
+                    if (line.StartsWith(
+                        "SAMPLE LEVEL G-GROUP CONCORDANCE " +
+                        "(LOCUS COMBINATIONS)",
+                        StringComparison.OrdinalIgnoreCase))
+                    {
+                        skipOldGGroupSummary = false;
+
+                        output.Add("");
+                        output.Add(
+                            "SAMPLE LEVEL CONCORDANCE (LOCUS COMBINATIONS)");
+
+                        continue;
+                    }
+
+                    continue;
+                }
+
+                // Standardize serological table headings.
+
+                if (line.Equals(
+                    "ALLELE LEVEL SEROLOGICAL CONCORDANCE",
+                    StringComparison.OrdinalIgnoreCase))
+                {
+                    output.Add("");
+                    output.Add(
+                        "ALLELE LEVEL CONCORDANCE " +
+                        "(BASELINE SEROLOGICAL EQUIVALENT " +
+                        "vs IMPUTED SEROLOGICAL EQUIVALENT)");
+
+                    continue;
+                }
+
+                if (line.Equals(
+                    "SAMPLE LEVEL SEROLOGICAL CONCORDANCE",
+                    StringComparison.OrdinalIgnoreCase))
+                {
+                    output.Add("");
+                    output.Add(
+                        "SAMPLE LEVEL CONCORDANCE " +
+                        "(BASELINE SEROLOGICAL EQUIVALENT " +
+                        "vs IMPUTED SEROLOGICAL EQUIVALENT)");
+
+                    continue;
+                }
+
+                // Standardize G-group sample-level heading.
+
+                if (line.StartsWith(
+                    "SAMPLE LEVEL G-GROUP CONCORDANCE",
+                    StringComparison.OrdinalIgnoreCase))
+                {
+                    output.Add("");
+                    output.Add(
+                        "SAMPLE LEVEL CONCORDANCE (LOCUS COMBINATIONS)");
+
+                    continue;
+                }
+
+                // Add spacing before table headings.
+
+                if (line.StartsWith(
+                    "ALLELE LEVEL CONCORDANCE",
+                    StringComparison.OrdinalIgnoreCase) ||
+                    line.StartsWith(
+                        "SAMPLE LEVEL CONCORDANCE",
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    output.Add("");
+                }
+
+                output.Add(line);
+            }
+
+            // Build the final report with run-level statistics first.
+
+            var final = new System.Collections.Generic.List<string>();
+
+            final.Add("IMPUTATION SUCCESS RATE");
+            final.Add(successLine);
+            final.Add("");
+
+            final.Add("INPUT MODIFICATION (RAW TO G-GROUP BASELINE)");
+            final.Add(modificationLine);
+
+            final.AddRange(output);
+
+            return string.Join(
+                Environment.NewLine,
+                final);
+        }
+
+        private string FormatQcForDisplay(string report)
+        {
+            var sb = new System.Text.StringBuilder();
+
+            string[] lines = report.Split(
+                new[] { "\r\n", "\n" },
+                StringSplitOptions.None);
+
+            const int labelWidth = 49;
+            const int valueWidth = 24;
+
+            foreach (string original in lines)
+            {
+                string line = original.Trim();
+
+                if (string.IsNullOrWhiteSpace(line))
+                {
+                    sb.AppendLine();
+                    continue;
+                }
+
+                string[] fields = line.Split('\t');
+
+                if (fields.Length == 3)
+                {
+                    string label = fields[0].Trim();
+                    string phased = fields[1].Trim();
+                    string unphased = fields[2].Trim();
+
+                    sb.AppendLine(
+                        label.PadRight(labelWidth) +
+                        phased.PadRight(valueWidth) +
+                        unphased);
+                }
+                else
+                {
+                    sb.AppendLine(line);
+                }
+            }
+
+            return sb.ToString().TrimEnd();
+        }
+
 
         // ===========================================================
         // MISMATCH MAP COMPUTATION + RED HIGHLIGHT SUPPORT (SINGLE COPY ONLY)
@@ -2551,46 +2911,46 @@ namespace HLAImputation
                 // ===========================================================
                 var wsRaw = wb.Worksheets.Add("Raw Input");
 
-            var rawTable = _rawInputData.Select(r => new
-            {
-                r.TxID,
-                r.Ethnicity,
-                r.PatType,
-                A1 = r.Loci.ContainsKey("A") ? r.Loci["A"][0] : "",
-                A2 = r.Loci.ContainsKey("A") ? r.Loci["A"][1] : "",
-                B1 = r.Loci.ContainsKey("B") ? r.Loci["B"][0] : "",
-                B2 = r.Loci.ContainsKey("B") ? r.Loci["B"][1] : "",
-                C1 = r.Loci.ContainsKey("C") ? r.Loci["C"][0] : "",
-                C2 = r.Loci.ContainsKey("C") ? r.Loci["C"][1] : "",
-                DRB11 = r.Loci.ContainsKey("DRB1") ? r.Loci["DRB1"][0] : "",
-                DRB12 = r.Loci.ContainsKey("DRB1") ? r.Loci["DRB1"][1] : "",
-                DRB3451 = r.Loci.ContainsKey("DRB345") ? r.Loci["DRB345"][0] : "",
-                DRB3452 = r.Loci.ContainsKey("DRB345") ? r.Loci["DRB345"][1] : "",
-                DQB11 = r.Loci.ContainsKey("DQB1") ? r.Loci["DQB1"][0] : "",
-                DQB12 = r.Loci.ContainsKey("DQB1") ? r.Loci["DQB1"][1] : "",
-                DQA11 = r.Loci.ContainsKey("DQA1") ? r.Loci["DQA1"][0] : "",
-                DQA12 = r.Loci.ContainsKey("DQA1") ? r.Loci["DQA1"][1] : "",
-                DPB11 = r.Loci.ContainsKey("DPB1") ? r.Loci["DPB1"][0] : "",
-                DPB12 = r.Loci.ContainsKey("DPB1") ? r.Loci["DPB1"][1] : "",
-                DPA11 = r.Loci.ContainsKey("DPA1") ? r.Loci["DPA1"][0] : "",
-                DPA12 = r.Loci.ContainsKey("DPA1") ? r.Loci["DPA1"][1] : ""
-            }).ToList();
+                var rawTable = _rawInputData.Select(r => new
+                {
+                    r.TxID,
+                    r.Ethnicity,
+                    r.PatType,
+                    A1 = r.Loci.ContainsKey("A") ? r.Loci["A"][0] : "",
+                    A2 = r.Loci.ContainsKey("A") ? r.Loci["A"][1] : "",
+                    B1 = r.Loci.ContainsKey("B") ? r.Loci["B"][0] : "",
+                    B2 = r.Loci.ContainsKey("B") ? r.Loci["B"][1] : "",
+                    C1 = r.Loci.ContainsKey("C") ? r.Loci["C"][0] : "",
+                    C2 = r.Loci.ContainsKey("C") ? r.Loci["C"][1] : "",
+                    DRB11 = r.Loci.ContainsKey("DRB1") ? r.Loci["DRB1"][0] : "",
+                    DRB12 = r.Loci.ContainsKey("DRB1") ? r.Loci["DRB1"][1] : "",
+                    DRB3451 = r.Loci.ContainsKey("DRB345") ? r.Loci["DRB345"][0] : "",
+                    DRB3452 = r.Loci.ContainsKey("DRB345") ? r.Loci["DRB345"][1] : "",
+                    DQB11 = r.Loci.ContainsKey("DQB1") ? r.Loci["DQB1"][0] : "",
+                    DQB12 = r.Loci.ContainsKey("DQB1") ? r.Loci["DQB1"][1] : "",
+                    DQA11 = r.Loci.ContainsKey("DQA1") ? r.Loci["DQA1"][0] : "",
+                    DQA12 = r.Loci.ContainsKey("DQA1") ? r.Loci["DQA1"][1] : "",
+                    DPB11 = r.Loci.ContainsKey("DPB1") ? r.Loci["DPB1"][0] : "",
+                    DPB12 = r.Loci.ContainsKey("DPB1") ? r.Loci["DPB1"][1] : "",
+                    DPA11 = r.Loci.ContainsKey("DPA1") ? r.Loci["DPA1"][0] : "",
+                    DPA12 = r.Loci.ContainsKey("DPA1") ? r.Loci["DPA1"][1] : ""
+                }).ToList();
 
-            wsRaw.Cell(1, 1).InsertTable(rawTable);
-            wsRaw.Columns().AdjustToContents();
+                wsRaw.Cell(1, 1).InsertTable(rawTable);
+                wsRaw.Columns().AdjustToContents();
 
-            // ===========================================================
-            // Sheet 2: Transformed Input (as displayed)
-            // ===========================================================
-            var wsInput = wb.Worksheets.Add("Transformed Input");
-            var inputItems = InputGrid.ItemsSource as System.Collections.IEnumerable;
+                // ===========================================================
+                // Sheet 2: Transformed Input (as displayed)
+                // ===========================================================
+                var wsInput = wb.Worksheets.Add("Transformed Input");
+                var inputItems = InputGrid.ItemsSource as System.Collections.IEnumerable;
 
-            if (inputItems != null)
-            {
-                var inputList = inputItems.Cast<object>().ToList();
-                wsInput.Cell(1, 1).InsertTable(inputList);
-                wsInput.Columns().AdjustToContents();
-            }
+                if (inputItems != null)
+                {
+                    var inputList = inputItems.Cast<object>().ToList();
+                    wsInput.Cell(1, 1).InsertTable(inputList);
+                    wsInput.Columns().AdjustToContents();
+                }
 
 
                 var wsMismatch =
@@ -2615,121 +2975,283 @@ namespace HLAImputation
 
                 wsMismatch.Columns().AdjustToContents();
 
+
                 // ===========================================================
                 // Sheet 5: QC Report
                 // ===========================================================
                 var wsQc = wb.Worksheets.Add("QC Report");
-            var qcText = QcReportTextBox.Text ?? "";
-            var lines = qcText.Split(new[] { "\r\n", "\n" }, StringSplitOptions.None);
 
-            for (int i = 0; i < lines.Length; i++)
-                wsQc.Cell(i + 1, 1).Value = lines[i];
+                string qcText = _standardizedQcReport ?? "";
 
-            wsQc.Column(1).Width = 130;
-            wsQc.Column(1).Style.Font.FontName = "Consolas";
-            wsQc.Column(1).Style.Font.FontSize = 11;
+                string[] lines = qcText.Split(
+                    new[] { "\r\n", "\n" },
+                    StringSplitOptions.None);
 
-            // ===========================================================
-            // Sheet 6: Run Settings (NEW)
-            // ===========================================================
-            var wsSettings = wb.Worksheets.Add("Run Settings");
-            wsSettings.Cell(1, 1).Value = "Setting";
-            wsSettings.Cell(1, 2).Value = "Value";
-            wsSettings.Row(1).Style.Font.Bold = true;
+                // Column headers
 
-            // If no run has occurred yet, build a live snapshot
-            var settings = (_lastRunSettings != null && _lastRunSettings.Count > 0)
-                ? _lastRunSettings
-                : BuildRunSettingsSnapshot(GetUseLocusMap(),
-                                           (cbUseIterativeApproach?.IsChecked == true),
-                                           (cbConvertToGGroup?.IsChecked == true),
-                                           GetResolutionMode(),
-                                           (_imputationWorklist ?? _inputData ?? new List<InputRecord>()).Count);
+                wsQc.Cell(1, 1).Value = "QC Metric";
+                wsQc.Cell(1, 2).Value = "Phased";
+                wsQc.Cell(1, 3).Value = "Unphased";
 
-            int r = 2;
-            foreach (var kv in settings)
-            {
-                wsSettings.Cell(r, 1).Value = kv.Key;
-                wsSettings.Cell(r, 2).Value = kv.Value;
-                r++;
-            }
+                wsQc.Range(1, 1, 1, 3).Style.Font.Bold = true;
 
-            wsSettings.Columns().AdjustToContents();
+                // Write QC report lines
 
-            //// ===========================================================
-            //// Sheet 7: Cleaning Audit (per-sample cleaning actions)
-            //// ===========================================================
-            //var wsAudit = wb.Worksheets.Add("DRB345 Cleaning Audit");
-            //wsAudit.Cell(1, 1).Value = "TxID";
-            //wsAudit.Cell(1, 2).Value = "Cleaning Actions Applied";
-            //wsAudit.Row(1).Style.Font.Bold = true;
+                for (int i = 0; i < lines.Length; i++)
+                {
+                    string[] fields = lines[i].Split('\t');
 
-            //var auditMap = BuildCleaningAudit();
-            //int ar = 2;
-            //foreach (var res in _allResults)
-            //{
-            //    var notes = auditMap.TryGetValue(res.TxID, out var list) && list.Count > 0
-            //        ? list
-            //        : new List<string>();
+                    int row = i + 2;
 
-            //    wsAudit.Cell(ar, 1).Value = res.TxID;
-            //    wsAudit.Cell(ar, 2).Value =
-            //        notes.Count > 0 ? string.Join("\n", notes) : "(no cleaning actions)";
-            //    wsAudit.Cell(ar, 2).Style.Alignment.WrapText = true;
-            //    ar++;
-            //}
-            //wsAudit.Cell(ar + 1, 1).Value =
-            //    $"Samples with ≥1 cleaning action: {_allResults.Count(x => !string.IsNullOrWhiteSpace(x.CleaningSummary))}";
-            //wsAudit.Column(1).AdjustToContents();
-            //wsAudit.Column(2).Width = 90;
+                    wsQc.Cell(row, 1).Value =
+                        fields.Length > 0 ? fields[0] : "";
+
+                    if (fields.Length > 1)
+                    {
+                        wsQc.Cell(row, 2).Value = fields[1];
+                    }
+
+                    if (fields.Length > 2)
+                    {
+                        wsQc.Cell(row, 3).Value = fields[2];
+                    }
+                }
+
+                // Column widths
+
+                wsQc.Column(1).Width = 58;
+                wsQc.Column(2).Width = 26;
+                wsQc.Column(3).Width = 26;
+
+                // Font
+
+                wsQc.Columns(1, 3).Style.Font.FontName = "Consolas";
+                wsQc.Columns(1, 3).Style.Font.FontSize = 11;
+
+                // Freeze header row
+
+                wsQc.SheetView.FreezeRows(1);
+
+                // Improve QC worksheet formatting.
+
+                int lastQcRow = wsQc.LastRowUsed().RowNumber();
+
+                for (int row = 2; row <= lastQcRow; row++)
+                {
+                    string label = wsQc.Cell(row, 1)
+                        .GetString()
+                        .Trim();
+
+                    // Hide decorative separator rows.
+
+                    if (label.Length > 0 &&
+                        label.All(c => c == '='))
+                    {
+                        wsQc.Row(row).Hide();
+                        continue;
+                    }
+
+                    // Format major QC section headings.
+
+                    bool isMajorHeading =
+                        label.StartsWith("ONE-FIELD CONCORDANCE") ||
+                        label.StartsWith("G-GROUP CONCORDANCE") ||
+                        label.StartsWith("STRICT TWO-FIELD CONCORDANCE") ||
+                        label.Equals("SEROLOGICAL CONCORDANCE");
+
+                    if (isMajorHeading)
+                    {
+                        var headingRange = wsQc.Range(
+                            row, 1, row, 3);
+
+                        headingRange.Style.Font.Bold = true;
+
+                        headingRange.Style.Fill.BackgroundColor =
+                            ClosedXML.Excel.XLColor.FromHtml("#D9EAF7");
+
+                        headingRange.Style.Font.FontSize = 12;
+                    }
+
+                    // Format allele-level and sample-level headings.
+
+                    bool isSubheading =
+                        label.StartsWith("ALLELE LEVEL") ||
+                        label.StartsWith("SAMPLE LEVEL");
+
+                    if (isSubheading)
+                    {
+                        var subheadingRange = wsQc.Range(
+                            row, 1, row, 3);
+
+                        subheadingRange.Style.Font.Bold = true;
+
+                        subheadingRange.Style.Fill.BackgroundColor =
+                            ClosedXML.Excel.XLColor.FromHtml("#EAF2F8");
+                    }
+
+                    // Format repeated column headers.
+
+                    bool isColumnHeader =
+                        label.Equals("Locus") ||
+                        label.Equals("Locus Combination");
+
+                    if (isColumnHeader)
+                    {
+                        var headerRange = wsQc.Range(
+                            row, 1, row, 3);
+
+                        headerRange.Style.Font.Bold = true;
+
+                        headerRange.Style.Fill.BackgroundColor =
+                            ClosedXML.Excel.XLColor.FromHtml("#DCEAF7");
+
+                        headerRange.Style.Border.BottomBorder =
+                            ClosedXML.Excel.XLBorderStyleValues.Thin;
+                    }
+                }
+
+                // Keep the existing three-column layout.
+
+                wsQc.Column(1).Width = 58;
+                wsQc.Column(2).Width = 26;
+                wsQc.Column(3).Width = 26;
+
+                // Format repeated concordance table headers.
+
+                for (int row = 2; row <= wsQc.LastRowUsed().RowNumber(); row++)
+                {
+                    string label = wsQc.Cell(row, 1)
+                        .GetString()
+                        .Trim();
+
+                    bool isTableHeader =
+                        label.Equals(
+                            "Locus",
+                            StringComparison.OrdinalIgnoreCase) ||
+                        label.Equals(
+                            "Locus Combination",
+                            StringComparison.OrdinalIgnoreCase);
+
+                    if (isTableHeader)
+                    {
+                        var headerRange = wsQc.Range(
+                            row,
+                            1,
+                            row,
+                            3);
+
+                        headerRange.Style.Font.Bold = true;
+
+                        headerRange.Style.Fill.BackgroundColor =
+                            ClosedXML.Excel.XLColor.FromHtml("#DCEAF7");
+
+                        headerRange.Style.Border.BottomBorder =
+                            ClosedXML.Excel.XLBorderStyleValues.Thin;
+                    }
+                }
 
 
-            // ===========================================================
-            // Sheet 8: Top 15 Diplotypes
-            // ===========================================================
+                // ===========================================================
+                // Sheet 6: Run Settings (NEW)
+                // ===========================================================
+                var wsSettings = wb.Worksheets.Add("Run Settings");
+                wsSettings.Cell(1, 1).Value = "Setting";
+                wsSettings.Cell(1, 2).Value = "Value";
+                wsSettings.Row(1).Style.Font.Bold = true;
 
-            var wsTop =
-                wb.Worksheets.Add(
-                    "Top 15 - Phased");
+                // If no run has occurred yet, build a live snapshot
+                var settings = (_lastRunSettings != null && _lastRunSettings.Count > 0)
+                    ? _lastRunSettings
+                    : BuildRunSettingsSnapshot(GetUseLocusMap(),
+                                               (cbUseIterativeApproach?.IsChecked == true),
+                                               (cbConvertToGGroup?.IsChecked == true),
+                                               GetResolutionMode(),
+                                               (_imputationWorklist ?? _inputData ?? new List<InputRecord>()).Count);
+
+                int r = 2;
+                foreach (var kv in settings)
+                {
+                    wsSettings.Cell(r, 1).Value = kv.Key;
+                    wsSettings.Cell(r, 2).Value = kv.Value;
+                    r++;
+                }
+
+                wsSettings.Columns().AdjustToContents();
+
+                //// ===========================================================
+                //// Sheet 7: Cleaning Audit (per-sample cleaning actions)
+                //// ===========================================================
+                //var wsAudit = wb.Worksheets.Add("DRB345 Cleaning Audit");
+                //wsAudit.Cell(1, 1).Value = "TxID";
+                //wsAudit.Cell(1, 2).Value = "Cleaning Actions Applied";
+                //wsAudit.Row(1).Style.Font.Bold = true;
+
+                //var auditMap = BuildCleaningAudit();
+                //int ar = 2;
+                //foreach (var res in _allResults)
+                //{
+                //    var notes = auditMap.TryGetValue(res.TxID, out var list) && list.Count > 0
+                //        ? list
+                //        : new List<string>();
+
+                //    wsAudit.Cell(ar, 1).Value = res.TxID;
+                //    wsAudit.Cell(ar, 2).Value =
+                //        notes.Count > 0 ? string.Join("\n", notes) : "(no cleaning actions)";
+                //    wsAudit.Cell(ar, 2).Style.Alignment.WrapText = true;
+                //    ar++;
+                //}
+                //wsAudit.Cell(ar + 1, 1).Value =
+                //    $"Samples with ≥1 cleaning action: {_allResults.Count(x => !string.IsNullOrWhiteSpace(x.CleaningSummary))}";
+                //wsAudit.Column(1).AdjustToContents();
+                //wsAudit.Column(2).Width = 90;
 
 
-            if (_topDiplotypeRows.Count > 0)
-            {
-                wsTop
-                    .Cell(1, 1)
-                    .InsertTable(
-                        _topDiplotypeRows);
-            }
-            else
-            {
-                wsTop.Cell(1, 1).Value =
-                    "No successful imputation results were available.";
-            }
+                // ===========================================================
+                // Sheet 8: Top 15 Diplotypes
+                // ===========================================================
+
+                var wsTop =
+                    wb.Worksheets.Add(
+                        "Top 15 - Phased");
 
 
-            wsTop.Columns().AdjustToContents();
+                if (_topDiplotypeRows.Count > 0)
+                {
+                    wsTop
+                        .Cell(1, 1)
+                        .InsertTable(
+                            _topDiplotypeRows);
+                }
+                else
+                {
+                    wsTop.Cell(1, 1).Value =
+                        "No successful imputation results were available.";
+                }
 
-            // ===========================================================
-            // Sheet 9: Top 15 Unphased Genotypes
-            // ===========================================================
-            var wsTopUnphased =
-                wb.Worksheets.Add(
-                    "Top 15 Unphased");
 
-            if (_topUnphasedGenotypeRows.Count > 0)
-            {
-                wsTopUnphased
-                    .Cell(1, 1)
-                    .InsertTable(
-                        _topUnphasedGenotypeRows);
-            }
-            else
-            {
-                wsTopUnphased.Cell(1, 1).Value =
-                    "No unphased genotype results were available.";
-            }
+                wsTop.Columns().AdjustToContents();
 
-            wsTopUnphased.Columns().AdjustToContents();
+                // ===========================================================
+                // Sheet 9: Top 15 Unphased Genotypes
+                // ===========================================================
+                var wsTopUnphased =
+                    wb.Worksheets.Add(
+                        "Top 15 Unphased");
+
+                if (_topUnphasedGenotypeRows.Count > 0)
+                {
+                    wsTopUnphased
+                        .Cell(1, 1)
+                        .InsertTable(
+                            _topUnphasedGenotypeRows);
+                }
+                else
+                {
+                    wsTopUnphased.Cell(1, 1).Value =
+                        "No unphased genotype results were available.";
+                }
+
+                wsTopUnphased.Columns().AdjustToContents();
 
                 // ===========================================================
                 // MISMATCH REVIEW - UNPHASED
@@ -2820,24 +3342,24 @@ namespace HLAImputation
                 // ===========================================================
 
                 foreach (var worksheet in wb.Worksheets)
-            {
-                FormatFrequencyColumns(worksheet);
-                FormatPercentageColumns(worksheet);
-            }
+                {
+                    FormatFrequencyColumns(worksheet);
+                    FormatPercentageColumns(worksheet);
+                }
 
                 // ===========================================================
                 // SAVE
                 // ===========================================================
                 wb.SaveAs(dlg.FileName);
 
-            MessageBox.Show(
-                "Export complete.",
-                "HLA Imputation Tool",
-                MessageBoxButton.OK,
-                MessageBoxImage.Information);
+                MessageBox.Show(
+                    "Export complete.",
+                    "HLA Imputation Tool",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Information);
 
             }
-                catch (Exception ex)
+            catch (Exception ex)
             {
                 MessageBox.Show(
                     "Excel export failed.\n\n" +

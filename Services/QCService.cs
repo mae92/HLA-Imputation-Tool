@@ -34,6 +34,8 @@ namespace HLAImputation.Services
     {
         public GGroupConversionService? GGroupService { get; set; }
 
+        public AlleleToSerologyService? AlleleToSerologyService { get; set; }
+
         public string GenerateQCReport(
             List<InputRecord> rawInput,
             List<InputRecord> transformedInput, // kept for compatibility, not used for concordance
@@ -78,6 +80,241 @@ namespace HLAImputation.Services
             sb.AppendLine("      Those one-field alleles remain one-field and are compared as-is in the two-field section.\n");
             sb.AppendLine(GenerateReportForMode(rawInput, baseline, results, "TwoField"));
 
+
+            return sb.ToString();
+        }
+
+        public string GenerateQCReport(
+    List<InputRecord> rawInput,
+    List<InputRecord> transformedInput,
+    List<ImputedDisplay> phasedResults,
+    List<ImputedDisplay> unphasedResults,
+    string resolutionMode,
+    List<InputRecord> serologyBaseline)
+        {
+            // Existing molecular QC calculations.
+
+            string phasedReport = GenerateQCReport(
+                rawInput,
+                transformedInput,
+                phasedResults,
+                resolutionMode);
+
+            string unphasedReport = GenerateQCReport(
+                rawInput,
+                transformedInput,
+                unphasedResults,
+                resolutionMode);
+
+            // Add serological QC independently.
+
+            phasedReport += Environment.NewLine;
+            phasedReport += "=================================";
+            phasedReport += Environment.NewLine;
+            phasedReport += "SEROLOGICAL CONCORDANCE";
+            phasedReport += Environment.NewLine;
+            phasedReport += "=================================";
+            phasedReport += Environment.NewLine;
+            phasedReport += GenerateSerologicalReport(
+                rawInput,
+                serologyBaseline,
+                phasedResults);
+
+            unphasedReport += Environment.NewLine;
+            unphasedReport += "=================================";
+            unphasedReport += Environment.NewLine;
+            unphasedReport += "SEROLOGICAL CONCORDANCE";
+            unphasedReport += Environment.NewLine;
+            unphasedReport += "=================================";
+            unphasedReport += Environment.NewLine;
+            unphasedReport += GenerateSerologicalReport(
+                rawInput,
+                serologyBaseline,
+                unphasedResults);
+
+            // Combine the phased and unphased reports.
+
+            return MergePhasedUnphasedReports(
+                phasedReport,
+                unphasedReport);
+        }
+
+        private string MergePhasedUnphasedReports(
+            string phasedReport,
+            string unphasedReport)
+        {
+            string[] phasedLines = phasedReport.Split(
+                new[] { "\r\n", "\n" },
+                StringSplitOptions.None);
+
+            string[] unphasedLines = unphasedReport.Split(
+                new[] { "\r\n", "\n" },
+                StringSplitOptions.None);
+
+            var sb = new StringBuilder();
+
+            var metricPattern = new System.Text.RegularExpressions.Regex(
+                @"^(.+?):\s*(\d+/\d+\s+\(\d+\.\d+%\)|0/0\s+\(N/A\))$");
+
+            // Collect unphased concordance values.
+
+            var unphasedValues = new Dictionary<int, string>();
+
+            for (int i = 0; i < unphasedLines.Length; i++)
+            {
+                string line = unphasedLines[i].Trim();
+
+                var match = metricPattern.Match(line);
+
+                if (!match.Success)
+                    continue;
+
+                string label = match.Groups[1].Value.Trim();
+
+                if (label.Equals(
+                    "Successful",
+                    StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (label.Equals(
+                    "Modified",
+                    StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                unphasedValues[i] = match.Groups[2].Value;
+            }
+
+            // Process phased report and combine results.
+
+            bool tableHeaderPending = false;
+
+            string pendingLabel = "Locus / Combination";
+
+            for (int i = 0; i < phasedLines.Length; i++)
+            {
+                string line = phasedLines[i];
+
+                string trimmed = line.Trim();
+
+                // Identify allele-level concordance headings.
+
+                bool isAlleleHeader =
+                    trimmed.StartsWith(
+                        "ALLELE LEVEL CONCORDANCE",
+                        StringComparison.OrdinalIgnoreCase) ||
+                    trimmed.StartsWith(
+                        "ALLELE LEVEL SEROLOGICAL CONCORDANCE",
+                        StringComparison.OrdinalIgnoreCase);
+
+                // Identify sample-level concordance headings.
+
+                bool isSampleHeader =
+                    trimmed.StartsWith(
+                        "SAMPLE LEVEL CONCORDANCE",
+                        StringComparison.OrdinalIgnoreCase) ||
+                    trimmed.StartsWith(
+                        "SAMPLE LEVEL G-GROUP CONCORDANCE",
+                        StringComparison.OrdinalIgnoreCase) ||
+                    trimmed.StartsWith(
+                        "SAMPLE LEVEL SEROLOGICAL CONCORDANCE",
+                        StringComparison.OrdinalIgnoreCase) ||
+                    trimmed.StartsWith(
+                        "SAMPLE LEVEL STRICT SEROLOGICAL CONCORDANCE",
+                        StringComparison.OrdinalIgnoreCase) ||
+                    trimmed.StartsWith(
+                        "SAMPLE LEVEL PARTIAL SEROLOGICAL CONCORDANCE",
+                        StringComparison.OrdinalIgnoreCase);
+
+                // Prepare a new table header.
+
+                if (isAlleleHeader || isSampleHeader)
+                {
+                    sb.AppendLine(line);
+
+                    tableHeaderPending = true;
+
+                    pendingLabel = isAlleleHeader
+                        ? "Locus"
+                        : "Locus Combination";
+
+                    continue;
+                }
+
+                // Check whether this line contains a QC metric.
+
+                var match = metricPattern.Match(trimmed);
+
+                if (!match.Success)
+                {
+                    sb.AppendLine(line);
+                    continue;
+                }
+
+                string label = match.Groups[1].Value.Trim();
+
+                string phasedValue = match.Groups[2].Value;
+
+                // Preserve run-level metadata.
+
+                if (label.Equals(
+                    "Successful",
+                    StringComparison.OrdinalIgnoreCase) ||
+                    label.Equals(
+                        "Modified",
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    sb.AppendLine(line);
+                    continue;
+                }
+
+                // Insert column headings before the first
+                // concordance result in each table.
+
+                if (tableHeaderPending)
+                {
+                    sb.AppendLine(
+                        pendingLabel + "\tPhased\tUnphased");
+
+                    tableHeaderPending = false;
+                }
+
+                // Retrieve the corresponding unphased result.
+
+                string unphasedValue = "N/A";
+
+                if (unphasedValues.TryGetValue(
+                    i,
+                    out string? value) &&
+                    i < unphasedLines.Length)
+                {
+                    var unphasedMatch = metricPattern.Match(
+                        unphasedLines[i].Trim());
+
+                    if (unphasedMatch.Success)
+                    {
+                        string unphasedLabel =
+                            unphasedMatch.Groups[1].Value.Trim();
+
+                        if (unphasedLabel.Equals(
+                            label,
+                            StringComparison.OrdinalIgnoreCase))
+                        {
+                            unphasedValue = value;
+                        }
+                    }
+                }
+
+                // Write the combined result.
+
+                sb.AppendLine(
+                    label + "\t" +
+                    phasedValue + "\t" +
+                    unphasedValue);
+            }
 
             return sb.ToString();
         }
@@ -638,6 +875,98 @@ namespace HLAImputation.Services
             double samplePct = sampleTotal > 0 ? (double)sampleCorrect / sampleTotal * 100 : 0;
             sb.AppendLine($"ALL LOCI: {sampleCorrect}/{sampleTotal} ({samplePct:F2}%)");
 
+            sb.AppendLine();
+            sb.AppendLine("SAMPLE LEVEL G-GROUP CONCORDANCE (LOCUS COMBINATIONS)");
+
+            var gGroupAlignment = BuildDuplicateSafeAlignment(
+                rawInput,
+                baselineGGroup,
+                results);
+
+            foreach (string[] combination in SerologyQcCombinations)
+            {
+                int combinationCorrect = 0;
+                int combinationTotal = 0;
+
+                for (int i = 0; i < results.Count; i++)
+                {
+                    ImputedDisplay result = results[i];
+
+                    if (!result.Success)
+                        continue;
+
+                    string qcKey = gGroupAlignment.QcKeyByResultIndex[i];
+
+                    if (string.IsNullOrWhiteSpace(qcKey))
+                        continue;
+
+                    if (!gGroupAlignment.BaselineByQcKey.TryGetValue(
+                        qcKey,
+                        out InputRecord? baseline))
+                    {
+                        continue;
+                    }
+
+                    bool matches = true;
+                    bool hasObservedTyping = false;
+
+                    foreach (string locus in combination)
+                    {
+                        if (!baseline.Loci.TryGetValue(
+                            locus,
+                            out string[]? inputAlleles))
+                        {
+                            continue;
+                        }
+
+                        string[] outputAlleles = GetResultAlleles(
+                            result,
+                            locus);
+
+                        string[] normalizedInput = inputAlleles
+                            .Select(a => string.IsNullOrWhiteSpace(a)
+                                ? ""
+                                : GGroupService!.ConvertAllele(
+                                    Normalize(a, "TwoField")))
+                            .ToArray();
+
+                        string[] normalizedOutput = outputAlleles
+                            .Select(a => string.IsNullOrWhiteSpace(a)
+                                ? ""
+                                : GGroupService!.ConvertAllele(
+                                    Normalize(a, "TwoField")))
+                            .ToArray();
+
+                        if (normalizedInput.Any(
+                            a => !string.IsNullOrWhiteSpace(a)))
+                        {
+                            hasObservedTyping = true;
+                        }
+
+                        if (!AllInputAllelesMatch(
+                            normalizedInput,
+                            normalizedOutput))
+                        {
+                            matches = false;
+                            break;
+                        }
+                    }
+
+                    if (!hasObservedTyping)
+                        continue;
+
+                    combinationTotal++;
+
+                    if (matches)
+                        combinationCorrect++;
+                }
+
+                string label = string.Join(",", combination);
+
+                sb.AppendLine(
+                    $"{label}: {FormatQcCount(combinationCorrect, combinationTotal)}");
+            }
+
             return sb.ToString();
         }
 
@@ -683,5 +1012,257 @@ namespace HLAImputation.Services
                 _ => new[] { "", "" }
             };
         }
+
+        private string GenerateSerologicalReport(
+            List<InputRecord> rawInput,
+            List<InputRecord> serologyBaseline,
+            List<ImputedDisplay> results)
+        {
+            var sb = new StringBuilder();
+            if (AlleleToSerologyService == null)
+            {
+                sb.AppendLine("Serology reference unavailable.");
+                return sb.ToString();
+            }
+
+            // Use harmonized full-resolution input, independent of the
+            // selected imputation resolution. Raw input is only for QC keys.
+            var alignment = BuildDuplicateSafeAlignment(
+                rawInput, serologyBaseline, results);
+            var baselineByQcKey = alignment.BaselineByQcKey;
+            var qcKeyByResultIndex = alignment.QcKeyByResultIndex;
+
+            // Cache each comparison once so allele, strict, partial and coverage
+            // calculations all use exactly the same mapping decisions.
+            var comparisons = new List<Dictionary<string, SerologyLocusResult>>();
+            for (int i = 0; i < results.Count; i++)
+            {
+                var perLocus = new Dictionary<string, SerologyLocusResult>(
+                    StringComparer.OrdinalIgnoreCase);
+                comparisons.Add(perLocus);
+                if (!results[i].Success) continue;
+                string qcKey = qcKeyByResultIndex[i];
+                if (string.IsNullOrWhiteSpace(qcKey) ||
+                    !baselineByQcKey.TryGetValue(qcKey, out var input)) continue;
+
+                foreach (string locus in SerologyQcLoci)
+                {
+                    if (!input.Loci.TryGetValue(locus, out var inputAlleles))
+                        continue;
+                    perLocus[locus] = CompareSerologyLocus(
+                        inputAlleles, GetResultAlleles(results[i], locus));
+                }
+            }
+
+            sb.AppendLine("ALLELE LEVEL SEROLOGICAL CONCORDANCE");
+            sb.AppendLine();
+            int observedTotal = 0;
+            int evaluableTotal = 0;
+            int excludedTotal = 0;
+            foreach (string locus in SerologyQcLoci)
+            {
+                int correct = 0, evaluable = 0, observed = 0, excluded = 0;
+                foreach (var sample in comparisons)
+                {
+                    if (!sample.TryGetValue(locus, out var c)) continue;
+                    correct += c.Correct;
+                    evaluable += c.Evaluable;
+                    observed += c.Observed;
+                    excluded += c.Excluded;
+                }
+                observedTotal += observed;
+                evaluableTotal += evaluable;
+                excludedTotal += excluded;
+                sb.AppendLine($"{locus}: {FormatQcCount(correct, evaluable)}");
+            }
+
+            AppendSerologySampleTable(sb, comparisons, strict: true);
+            AppendSerologySampleTable(sb, comparisons, strict: false);
+
+            sb.AppendLine();
+            sb.AppendLine("SEROLOGICAL COMPARISON COVERAGE");
+            sb.AppendLine($"Observed input allele copies: {observedTotal}");
+            sb.AppendLine($"Evaluable input allele copies: {evaluableTotal}");
+            sb.AppendLine($"Excluded input allele copies: {excludedTotal}");
+            sb.AppendLine($"Overall evaluable allele coverage: " +
+                (observedTotal == 0 ? "N/A" :
+                 $"{100.0 * evaluableTotal / observedTotal:F2}%"));
+
+            sb.AppendLine($"Reference: {AlleleToSerologyService.ReferenceFileName}");
+
+            sb.AppendLine("DQA1 serological concordance is limited by the reference table's available positive antigen assignments. Alleles without supported mappings are excluded from strict evaluation.");
+
+            return sb.ToString();
+        }
+
+        private void AppendSerologySampleTable(
+            StringBuilder sb,
+            List<Dictionary<string, SerologyLocusResult>> comparisons,
+            bool strict)
+        {
+            sb.AppendLine();
+            sb.AppendLine(strict
+                ? "SAMPLE LEVEL STRICT SEROLOGICAL CONCORDANCE"
+                : "SAMPLE LEVEL PARTIAL SEROLOGICAL CONCORDANCE");
+            sb.AppendLine();
+
+            foreach (string[] combination in SerologyQcCombinations)
+            {
+                int correct = 0, total = 0;
+                foreach (var sample in comparisons)
+                {
+                    bool hasObserved = false;
+                    bool hasEvaluable = false;
+                    bool fullyEvaluable = true;
+                    bool allMatch = true;
+                    foreach (string locus in combination)
+                    {
+                        if (!sample.TryGetValue(locus, out var c) ||
+                            !c.HasObservedTyping) continue;
+                        hasObserved = true;
+                        if (!c.IsFullyEvaluable)
+                        {
+                            fullyEvaluable = false;
+                            continue;
+                        }
+                        hasEvaluable = true;
+                        if (!c.AllMatch) allMatch = false;
+                    }
+                    bool include = strict
+                        ? hasObserved && fullyEvaluable && hasEvaluable
+                        : hasEvaluable;
+                    if (!include) continue;
+                    total++;
+                    if (allMatch) correct++;
+                }
+                sb.AppendLine($"{string.Join(",", combination)}: " +
+                    FormatQcCount(correct, total));
+            }
+        }
+
+        private static readonly string[] SerologyQcLoci =
+{
+    "A",
+    "B",
+    "C",
+    "DRB1",
+    "DRB345",
+    "DQB1",
+    "DQA1",
+    "DPB1",
+    "DPA1"
+};
+
+        private static readonly string[][] SerologyQcCombinations =
+        {
+    new[] { "A", "B", "DRB1", "DQB1" },
+
+    new[] { "A", "B", "C", "DRB1", "DQB1" },
+
+    new[]
+    {
+        "A", "B", "C", "DRB1",
+        "DRB345", "DQB1", "DQA1"
+    },
+
+    new[]
+    {
+        "A", "B", "C", "DRB1",
+        "DRB345", "DQB1", "DQA1",
+        "DPB1", "DPA1"
+    },
+
+    new[] { "A", "B", "C" },
+
+    new[] { "DRB1", "DRB345", "DQA1", "DQB1" },
+
+    new[] { "DRB1", "DRB345" },
+
+    new[] { "DQA1", "DQB1" },
+
+    new[] { "DPA1", "DPB1" }
+};
+
+        private sealed class SerologyLocusResult
+        {
+            public int Correct { get; set; }
+            public int Evaluable { get; set; }
+            public int Excluded { get; set; }
+            public int Observed { get; set; }
+            public bool HasObservedTyping => Observed > 0;
+            public bool IsFullyEvaluable =>
+                Observed > 0 && Excluded == 0 && Evaluable == Observed;
+            public bool AllMatch => IsFullyEvaluable && Correct == Evaluable;
+        }
+
+        private SerologyLocusResult CompareSerologyLocus(
+            string[] inputAlleles,
+            string[] outputAlleles)
+        {
+            var result = new SerologyLocusResult();
+            if (AlleleToSerologyService == null) return result;
+
+            var inputAntigens = new List<string>();
+            var outputAntigens = new List<string>();
+            foreach (string allele in inputAlleles)
+            {
+                if (string.IsNullOrWhiteSpace(allele) ||
+                    allele.Equals("DRBX*NNNN", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                result.Observed++;
+                if (AlleleToSerologyService.TryConvert(allele, out var antigen, out _))
+                    inputAntigens.Add(antigen);
+            }
+            if (result.Observed == 0) return result;
+
+            // All observed input copies must map for whole-locus evaluation.
+            if (inputAntigens.Count != result.Observed)
+            {
+                result.Excluded = result.Observed;
+                return result;
+            }
+
+            bool outputMappingFailed = false;
+            foreach (string allele in outputAlleles)
+            {
+                if (string.IsNullOrWhiteSpace(allele) ||
+                    allele.Equals("DRBX*NNNN", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (AlleleToSerologyService.TryConvert(allele, out var antigen, out _))
+                    outputAntigens.Add(antigen);
+                else
+                    outputMappingFailed = true;
+            }
+            if (outputMappingFailed || outputAntigens.Count < inputAntigens.Count)
+            {
+                result.Excluded = result.Observed;
+                return result;
+            }
+
+            result.Evaluable = result.Observed;
+            foreach (string antigen in inputAntigens)
+            {
+                int index = outputAntigens.FindIndex(x =>
+                    x.Equals(antigen, StringComparison.OrdinalIgnoreCase));
+                if (index < 0) continue;
+                result.Correct++;
+                outputAntigens.RemoveAt(index);
+            }
+            return result;
+        }
+
+        private static string FormatQcCount(
+            int correct,
+            int total)
+        {
+            if (total == 0)
+                return "0/0 (N/A)";
+
+            double percentage =
+                (double)correct / total * 100.0;
+
+            return $"{correct}/{total} ({percentage:F2}%)";
+        }
+
     }
 }
