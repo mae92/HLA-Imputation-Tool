@@ -9,7 +9,7 @@
         <StackPanel Orientation="Horizontal" DockPanel.Dock="Top"
                     Background="#2C3E50" Height="60" VerticalAlignment="Center">
 
-            <TextBlock Text="HLA Imputation Tool v2"
+            <TextBlock Text="HLA Imputation Tool"
                        Foreground="White"
                        FontWeight="Bold" 
                        FontSize="32"
@@ -183,9 +183,11 @@
                             Height="150"
                             IsReadOnly="True"
                             AcceptsReturn="True"
-                            TextWrapping="Wrap"
+                            TextWrapping="NoWrap"
+                            FontFamily="Consolas"
+                            FontSize="12"
                             VerticalScrollBarVisibility="Auto"
-                            FontFamily="Consolas"/>
+                            HorizontalScrollBarVisibility="Auto"/>
                 </GroupBox>
 
 
@@ -257,7 +259,7 @@
                     <!-- LEFT -->
                     <StackPanel Grid.Row="0" Grid.Column="0">
                         <TextBlock FontWeight="SemiBold"
-                                   Text="HLA Imputation Tool (Version 1.0)"/>
+                                   Text="HLA Imputation Tool (Version 1.1)"/>
                         <TextBlock Text="Mitchell Ellison, PhD &amp; Qingyong Xu, PhD, F(ACHI)"
                                    FontSize="12"/>
                         <TextBlock Text="UPMC / University of Pittsburgh"
@@ -269,9 +271,11 @@
                                 HorizontalAlignment="Right">
                         <TextBlock FontWeight="SemiBold"
                                    Text="Reference Dataset"/>
-                        <TextBlock Text="Gragert L et al. bioRxiv 2026"
+                        <TextBlock Text="Gragert, L., Madbouly, A., Bashyal, P., Wadsworth, K., Kempenich, J., Bolon, Y.T. and Maiers, M., 2026. Classical HLA allele and haplotype frequency estimates in US populations. Human Immunology, 87(8), p.111792."
                                    FontSize="12"
-                                   TextAlignment="Right"/>
+                                   TextWrapping="Wrap"
+                                   MaxWidth="400"
+                                   TextAlignment="Left"/>
                     </StackPanel>
 
                     <!-- FULL WIDTH -->
@@ -283,7 +287,7 @@
                             FontSize="12">
 
                             <Run Text="How to cite:" FontWeight="SemiBold"/>
-                            <Run Text=" Ellison MA II, Xu Q. HLA Imputation Tool (Starzl Institute, UPMC)."/>
+                            <Run Text=" Ellison MA, Xu Q, Zeevi A. HLA Imputation Tool (Starzl Institute, UPMC)."/>
 
                     </TextBlock>
 

@@ -10,6 +10,24 @@ namespace HLAImputation.Services
     {
         private readonly ReferenceStore _store;
 
+        // ===========================================================
+        // UNPHASED GENOTYPE AGGREGATION
+        // ===========================================================
+        //
+        // One accumulator represents one canonical unphased genotype.
+        // Every accepted phased diplotype mapping to the genotype
+        // contributes its frequency to FrequencySum.
+        private sealed class UnphasedGenotypeAccumulator
+        {
+            public string Key { get; set; } = "";
+
+            public double FrequencySum { get; set; }
+
+            public int CompatiblePhasedDiplotypeCount { get; set; }
+
+            public DiplotypeResult? RepresentativeDiplotype { get; set; }
+        }
+
         // Settings driven by GUI
         public int MaxHaplotypes { get; set; } = 1000000;
         public bool MustMatchInput { get; set; } = true;
@@ -32,97 +50,230 @@ namespace HLAImputation.Services
             "A","B","DRB1","DQB1","C","DQA1","DRB345","DPB1","DPA1"
         };
 
-        public string IfNoRaceListedUse { get; set; } = "FiveRaceAverage";
-        public string IfNoHapsForRaceUse { get; set; } = "HighestOfAnyRace";
+        public string IfNoEthnicityListedUse { get; set; } = "FiveEthnicityAverage";
+        public string IfNoHapsForEthnicityUse { get; set; } = "HighestOfAnyEthnicity";
 
         public ImputationEngine(ReferenceStore store)
         {
             _store = store ?? throw new ArgumentNullException(nameof(store));
         }
 
-        // Race Handling Strategy:
-            // Race provided: CAU → FiveRaceAverage → HighestOfAnyRace ✅
-            // No race: FiveRaceAverage → HighestOfAnyRace ✅
+        // Ethnicity Handling Strategy:
+        // Ethnicity provided: CAU → FiveEthnicityAverage → HighestOfAnyEthnicity ✅
+        // No ethnicity: FiveEthnicityAverage → HighestOfAnyEthnicity ✅
 
+        // Compatibility wrapper.
+        //
+        // Existing callers that only need the selected rank-1 diplotype
+        // can continue calling ProcessSingle().
         public DiplotypeResult? ProcessSingle(
-    InputRecord input,
-    out string failureReason,
-    out string raceStrategyUsed)
+            InputRecord input,
+            out string failureReason,
+            out string ethnicityStrategyUsed)
+        {
+            return ProcessCandidateSet(
+                input,
+                out failureReason,
+                out ethnicityStrategyUsed)
+                .Best;
+        }
+
+
+        // Main imputation method.
+        //
+        // This returns:
+        //   1. The selected rank-1 diplotype
+        //   2. The Top 15 diplotypes from the winning ethnicity tier
+        //   3. All reference-supported phase arrangements of the
+        //      selected unphased genotype
+        public ImputationCandidateSet ProcessCandidateSet(
+            InputRecord input,
+            out string failureReason,
+            out string ethnicityStrategyUsed)
         {
             failureReason = "";
-            raceStrategyUsed = "";
+            ethnicityStrategyUsed = "";
 
-            var transformed = TransformInputForImputation(input);
-            bool hasRace = !string.IsNullOrWhiteSpace(input.Race);
+            var transformed =
+                TransformInputForImputation(input);
 
-            // Build the ordered strategy chain
-            // Race provided:  RACE -> FiveRaceAverage -> HighestOfAnyRace
-            // No race:        FiveRaceAverage -> HighestOfAnyRace
-            var attempts = new List<(string Column, string Label)>();
+            bool hasEthnicity =
+                !string.IsNullOrWhiteSpace(input.Ethnicity);
 
-            if (hasRace)
+            var attempts =
+                new List<(string Column, string Label)>();
+
+            if (hasEthnicity)
             {
-                string raceCol = input.Race.Trim().ToUpperInvariant();
-                attempts.Add((raceCol, "Race-specific (" + raceCol + ")"));
-                attempts.Add(("FiveRaceAverage", "Five-race average (fallback after race)"));
-                attempts.Add(("HighestOfAnyRace", "Highest of any race (fallback after five-race average)"));
+                string ethnicityColumn =
+                    input.Ethnicity
+                        .Trim()
+                        .ToUpperInvariant();
+
+                attempts.Add(
+                    (
+                        ethnicityColumn,
+                        "Ethnicity-specific (" +
+                        ethnicityColumn +
+                        ")"
+                    ));
+
+                attempts.Add(
+                    (
+                        "FiveEthnicityAverage",
+                        "Five-ethnicity average " +
+                        "(fallback after ethnicity)"
+                    ));
+
+                attempts.Add(
+                    (
+                        "HighestOfAnyEthnicity",
+                        "Highest of any ethnicity " +
+                        "(fallback after five-ethnicity average)"
+                    ));
             }
             else
             {
-                attempts.Add(("FiveRaceAverage", "Five-race average (no race listed)"));
-                attempts.Add(("HighestOfAnyRace", "Highest of any race (fallback after five-race average)"));
+                attempts.Add(
+                    (
+                        "FiveEthnicityAverage",
+                        "Five-ethnicity average " +
+                        "(no ethnicity listed)"
+                    ));
+
+                attempts.Add(
+                    (
+                        "HighestOfAnyEthnicity",
+                        "Highest of any ethnicity " +
+                        "(fallback after five-ethnicity average)"
+                    ));
             }
 
-            string lastFailureReason = "Imputation failed.";
+            string lastFailureReason =
+                "Imputation failed.";
 
             foreach (var attempt in attempts)
             {
-                raceStrategyUsed = attempt.Label;
+                ethnicityStrategyUsed =
+                    attempt.Label;
 
-                var candidates = _store.QueryTopHaplotypesForColumn(
-                    transformed,
-                    orderedLoci: SearchOrder,
-                    useLocus: UseLocus,
-                    topN: MaxHaplotypes,
-                    freqCol: attempt.Column
-                );
+                var candidates =
+                    _store.QueryTopHaplotypesForColumn(
+                        transformed,
+                        orderedLoci: SearchOrder,
+                        useLocus: UseLocus,
+                        topN: MaxHaplotypes,
+                        freqCol: attempt.Column);
 
-                if (candidates == null || candidates.Count == 0)
+                if (candidates == null ||
+                    candidates.Count == 0)
                 {
                     lastFailureReason =
-                        "No candidate haplotypes were found using " + attempt.Column + ".";
+                        "No candidate haplotypes were found using " +
+                        attempt.Column +
+                        ".";
 
-                    continue; // try next tier
+                    continue;
                 }
 
-                candidates = candidates.OrderByDescending(h => h.Frequency).ToList();
+                candidates =
+                    candidates
+                        .OrderByDescending(
+                            h => h.Frequency)
+                        .ToList();
 
-                bool singleHaplotypeCandidate = candidates.Count == 1;
+                bool singleHaplotypeCandidate =
+                    candidates.Count == 1;
 
-                var best = FindBestDiplotypePruned(transformed, candidates);
+                // This method now produces both:
+                // 1. Top 15 phased diplotypes
+                // 2. Top 15 unphased genotype groups
+                var rankedSet =
+                    FindRankedPhasedAndUnphasedResults(
+                        transformed,
+                        candidates,
+                        phasedKeep: 15,
+                        unphasedKeep: 15);
 
-                if (best != null)
+                if (rankedSet.Top15.Count == 0)
                 {
-                    best.FinalSelection =
-                        singleHaplotypeCandidate
-                            ? "single haplotype homozygous imputation"
-                            : "highest frequency";
-                    best.RaceStrategyUsed = raceStrategyUsed;
-                    best.FailureReason = "";
-                    best.IsSingleHaplotypeImputation = singleHaplotypeCandidate;
-                    return best;
+                    lastFailureReason =
+                        MustMatchInput
+                            ? "No diplotype fully matched the input " +
+                              "at the one-field level using " +
+                              attempt.Column +
+                              " (Must Match Input / strict mode)."
+                            : "No acceptable diplotype could be formed " +
+                              "using " +
+                              attempt.Column +
+                              ".";
+
+                    continue;
                 }
 
-                lastFailureReason = MustMatchInput
-                    ? "No diplotype fully matched the input at the one-field level using " + attempt.Column + " (Must Match Input / strict mode)."
-                    : "No acceptable diplotype could be formed using " + attempt.Column + ".";
-                // try next tier
+                var best =
+                    rankedSet.Top15[0];
+
+                best.FinalSelection =
+                    singleHaplotypeCandidate
+                        ? "single haplotype homozygous imputation"
+                        : "highest phased diplotype frequency";
+
+                best.EthnicityStrategyUsed =
+                    ethnicityStrategyUsed;
+
+                best.FailureReason = "";
+
+                best.IsSingleHaplotypeImputation =
+                    singleHaplotypeCandidate;
+
+                // Apply the winning ethnicity strategy to all retained
+                // phased diplotypes.
+                foreach (var diplotype in rankedSet.Top15)
+                {
+                    diplotype.EthnicityStrategyUsed =
+                        ethnicityStrategyUsed;
+                }
+
+                // Apply rank and ethnicity information to the unphased rows.
+                for (int index = 0;
+                     index < rankedSet.Top15Unphased.Count;
+                     index++)
+                {
+                    var genotype =
+                        rankedSet.Top15Unphased[index];
+
+                    genotype.Rank =
+                        index + 1;
+
+                    genotype.Ethnicity =
+                        transformed.Ethnicity;
+
+                    if (genotype.RepresentativeDiplotype != null)
+                    {
+                        genotype.RepresentativeDiplotype
+                            .EthnicityStrategyUsed =
+                            ethnicityStrategyUsed;
+
+                        genotype.RepresentativeDiplotype
+                            .FinalSelection =
+                            "highest-frequency phase within " +
+                            "ranked unphased genotype";
+                    }
+                }
+
+                rankedSet.Best =
+                    best;
+
+                return rankedSet;
             }
 
-            // All tiers failed
-            failureReason = lastFailureReason;
-            return null;
+            failureReason =
+                lastFailureReason;
+
+            return new ImputationCandidateSet();
         }
+
 
         private InputRecord TransformInputForImputation(InputRecord input)
         {
@@ -130,7 +281,7 @@ namespace HLAImputation.Services
             var copy = new InputRecord
             {
                 TxID = input.TxID,
-                Race = input.Race,
+                Ethnicity = input.Ethnicity,
                 PatType = input.PatType,
                 Loci = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase)
             };
@@ -168,88 +319,380 @@ namespace HLAImputation.Services
         }
 
 
-        private DiplotypeResult? FindBestDiplotypePruned(InputRecord input, List<Haplotype> candidates)
+        private ImputationCandidateSet FindRankedPhasedAndUnphasedResults(
+            InputRecord input,
+            List<Haplotype> candidates,
+            int phasedKeep,
+            int unphasedKeep)
         {
-            double bestProduct = -1.0;
-            int bestMismatch = int.MaxValue;
+            var topPhased =
+                new List<DiplotypeResult>(phasedKeep);
 
-            Haplotype? bestH1 = null;
-            Haplotype? bestH2 = null;
+            // ===========================================================
+            // COMPLETE NINE-LOCUS UNPHASED GENOTYPE DEFINITION
+            // ===========================================================
+            //
+            // Selected loci continue to control:
+            //   - Candidate haplotype identification
+            //   - Input matching
+            //   - Mismatch calculations
+            //
+            // All nine loci define the complete unphased genotype.
+            //
+            // This prevents different complete HLA genotypes from
+            // being combined simply because they match at the
+            // selected input loci.
 
-            int n = candidates.Count;
-
-            for (int i = 0; i < n; i++)
+            string[] requiredLoci =
             {
-                var h1 = candidates[i];
-                double fi = h1.Frequency;
+                "A",
+                "B",
+                "C",
+                "DRB1",
+                "DRB345",
+                "DQA1",
+                "DQB1",
+                "DPA1",
+                "DPB1"
+            };
 
-                // ✅ Strict mode pruning (existing logic preserved)
-                if (MustMatchInput && bestH1 != null && (fi * fi) < bestProduct)
-                    break;
+            // Preserve the configured search order while ensuring
+            // each locus appears only once.
 
-                // ✅ Smart allow-mismatch pruning:
-                // once we have already found a 0-mismatch solution, only a higher-product 0-mismatch pair can beat it
-                if (!MustMatchInput && bestMismatch == 0 && bestH1 != null && (fi * fi) < bestProduct)
-                    break;
+            var activeLoci = SearchOrder
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
 
-                for (int j = i; j < n; j++)
+            // Verify that all nine required loci are present.
+
+            if (activeLoci.Count != requiredLoci.Length ||
+                requiredLoci.Any(locus =>
+                    !activeLoci.Contains(
+                        locus,
+                        StringComparer.OrdinalIgnoreCase)))
+            {
+                throw new InvalidOperationException(
+                    "Complete unphased genotype ranking requires " +
+                    "all nine HLA loci in SearchOrder.");
+            }
+
+            var unphasedGroups =
+                new Dictionary<string, UnphasedGenotypeAccumulator>(
+                    StringComparer.OrdinalIgnoreCase);
+
+            int bestMismatch =
+                int.MaxValue;
+
+            int candidateCount =
+                candidates.Count;
+
+            for (int i = 0;
+                 i < candidateCount;
+                 i++)
+            {
+                Haplotype h1 =
+                    candidates[i];
+
+                for (int j = i;
+                     j < candidateCount;
+                     j++)
                 {
-                    var h2 = candidates[j];
-                    double product = fi * h2.Frequency;
+                    Haplotype h2 =
+                        candidates[j];
 
-                    // ✅ Strict mode pruning (existing logic preserved)
-                    if (MustMatchInput && bestH1 != null && product < bestProduct)
-                        break;
+                    int mismatchCutoff =
+                        MustMatchInput
+                            ? 0
+                            : bestMismatch;
 
-                    // ✅ Smart allow-mismatch pruning:
-                    // if bestMismatch is already 0, lower product cannot beat the current best 0-mismatch solution
-                    if (!MustMatchInput && bestMismatch == 0 && bestH1 != null && product < bestProduct)
-                        break;
+                    int mismatch =
+                        CalculateMismatchOneField(
+                            input,
+                            h1,
+                            h2,
+                            mismatchCutoff);
 
-                    // ✅ NEW:
-                    // Stop mismatch counting early if the current pair is already worse than the best mismatch found so far
-                    int cutoff = MustMatchInput ? 0 : bestMismatch;
-                    int mismatch = CalculateMismatchOneField(input, h1, h2, cutoff);
-
-                    if (MustMatchInput)
+                    // Strict mode accepts only zero-mismatch pairs.
+                    if (MustMatchInput &&
+                        mismatch != 0)
                     {
-                        if (mismatch != 0) continue;
-
-                        if (product > bestProduct)
-                        {
-                            bestProduct = product;
-                            bestH1 = h1;
-                            bestH2 = h2;
-                        }
+                        continue;
                     }
-                    else
+
+                    // In allow-mismatch mode, a lower mismatch tier
+                    // replaces all results accumulated from a worse tier.
+                    if (!MustMatchInput &&
+                        mismatch < bestMismatch)
                     {
-                        if (mismatch < bestMismatch || (mismatch == bestMismatch && product > bestProduct))
+                        bestMismatch =
+                            mismatch;
+
+                        topPhased.Clear();
+                        unphasedGroups.Clear();
+                    }
+
+                    // Ignore results outside the selected minimum-mismatch tier.
+                    if (!MustMatchInput &&
+                        mismatch != bestMismatch)
+                    {
+                        continue;
+                    }
+
+                    var result =
+                        new DiplotypeResult
                         {
-                            bestMismatch = mismatch;
-                            bestProduct = product;
-                            bestH1 = h1;
-                            bestH2 = h2;
-                        }
+                            TxID =
+                                input.TxID,
+
+                            Ethnicity =
+                                input.Ethnicity,
+
+                            PatType =
+                                input.PatType,
+
+                            H1 =
+                                h1,
+
+                            H2 =
+                                h2,
+
+                            MismatchCount =
+                                mismatch,
+
+                            NumberInputAlleles =
+                                CountInputAlleles(input)
+                        };
+
+                    // Maintain the independently ranked Top 15 phased results.
+                    InsertTop(
+                        topPhased,
+                        result,
+                        phasedKeep);
+
+                    // Convert this accepted phased diplotype into a
+                    // canonical unphased genotype.
+                    string unphasedKey =
+                        BuildUnphasedKey(
+                            result,
+                            activeLoci);
+
+                    if (!unphasedGroups.TryGetValue(
+                            unphasedKey,
+                            out UnphasedGenotypeAccumulator? accumulator))
+                    {
+                        accumulator =
+                            new UnphasedGenotypeAccumulator
+                            {
+                                Key =
+                                    unphasedKey
+                            };
+
+                        unphasedGroups[unphasedKey] =
+                            accumulator;
+                    }
+
+                    // Preserve the existing application formula:
+                    //
+                    // Diplotype frequency =
+                    // haplotype 1 frequency * haplotype 2 frequency
+                    accumulator.FrequencySum += result.FreqDip;
+
+                    accumulator.CompatiblePhasedDiplotypeCount++;
+
+
+                    if (accumulator.RepresentativeDiplotype == null ||
+                        result.FreqDip >
+                        accumulator.RepresentativeDiplotype.FreqDip)
+                    {
+                        accumulator.RepresentativeDiplotype =
+                            result;
                     }
                 }
             }
 
-            if (bestH1 == null || bestH2 == null)
-                return null;
+            var topUnphasedAccumulators =
+                unphasedGroups.Values
+                    .OrderByDescending(x => x.FrequencySum)
+                    .ThenBy(
+                        x => x.Key,
+                        StringComparer.OrdinalIgnoreCase)
+                    .Take(unphasedKeep)
+                    .ToList();
 
-            int finalMismatch = CalculateMismatchOneField(input, bestH1, bestH2, int.MaxValue);
+            double top15UnphasedFrequencySum =
+                topUnphasedAccumulators.Sum(x => x.FrequencySum);
 
-            return new DiplotypeResult
+            var topUnphased = new List<UnphasedGenotypeResult>();
+
+            for (int index = 0;
+                 index < topUnphasedAccumulators.Count;
+                 index++)
             {
-                TxID = input.TxID,
-                Race = input.Race,
-                PatType = input.PatType,
-                H1 = bestH1,
-                H2 = bestH2,
-                MismatchCount = finalMismatch,
-                NumberInputAlleles = CountInputAlleles(input)
+                var accumulator = topUnphasedAccumulators[index];
+
+                topUnphased.Add(new UnphasedGenotypeResult
+                {
+                    TxID = input.TxID,
+                    Ethnicity = input.Ethnicity,
+                    Rank = index + 1,
+
+                    UnphasedGenotype = accumulator.Key,
+
+                    UnphasedGenotypeFrequency =
+                        accumulator.FrequencySum,
+
+                    CompatiblePhasedDiplotypeCount =
+                        accumulator.CompatiblePhasedDiplotypeCount,
+
+                    PercentOfTop15Unphased =
+                        top15UnphasedFrequencySum > 0
+                            ? accumulator.FrequencySum /
+                              top15UnphasedFrequencySum * 100.0
+                            : 0.0,
+
+                    RepresentativeDiplotype =
+                        accumulator.RepresentativeDiplotype
+                });
+            }
+
+            // Retain only the aggregated frequency for each genotype.
+            // No individual phase lists are retained.
+            var frequencyLookup = unphasedGroups.ToDictionary(
+                x => x.Key,
+                x => x.Value.FrequencySum,
+                StringComparer.OrdinalIgnoreCase);
+
+            return new ImputationCandidateSet
+            {
+                Best = topPhased.FirstOrDefault(),
+                Top15 = topPhased,
+                Top15Unphased = topUnphased,
+                UnphasedFrequencyByKey = frequencyLookup
             };
+        } // End FindRankedPhasedAndUnphasedResults()
+
+        private static void InsertTop(
+            List<DiplotypeResult> top,
+            DiplotypeResult candidate,
+            int keep)
+        {
+            // Find the first existing record whose frequency is below
+            // the new candidate's frequency.
+            int insertionIndex =
+                top.FindIndex(
+                    existing =>
+                        candidate.FreqDip >
+                        existing.FreqDip);
+
+
+            if (insertionIndex < 0)
+            {
+                // Candidate belongs at the end.
+                top.Add(candidate);
+            }
+            else
+            {
+                top.Insert(
+                    insertionIndex,
+                    candidate);
+            }
+
+
+            // Retain only the requested number of records.
+            if (top.Count > keep)
+            {
+                top.RemoveAt(
+                    top.Count - 1);
+            }
+        }
+
+
+        public static string BuildUnphasedKey(
+            DiplotypeResult diplotype,
+            List<string> loci)
+        {
+            return string.Join(
+                "|",
+                loci.Select(
+                    locus =>
+                    {
+                        string allele1 =
+                            diplotype.H1.Alleles.TryGetValue(
+                                locus,
+                                out var h1Allele)
+                                ? h1Allele
+                                : "";
+
+
+                        string allele2 =
+                            diplotype.H2.Alleles.TryGetValue(
+                                locus,
+                                out var h2Allele)
+                                ? h2Allele
+                                : "";
+
+
+                        var sortedAlleles =
+                            new[] { allele1, allele2 }
+                                .OrderBy(
+                                    allele => allele,
+                                    StringComparer.OrdinalIgnoreCase);
+
+
+                        return
+                            $"{locus}=" +
+                            string.Join(
+                                "/",
+                                sortedAlleles);
+                    }));
+        }
+
+
+        private static string CanonicalPairKey(
+            DiplotypeResult diplotype,
+            List<string> loci)
+        {
+            string haplotype1 =
+                HaplotypeText(
+                    diplotype.H1.Alleles,
+                    loci);
+
+
+            string haplotype2 =
+                HaplotypeText(
+                    diplotype.H2.Alleles,
+                    loci);
+
+
+            return string.Compare(
+                haplotype1,
+                haplotype2,
+                StringComparison.OrdinalIgnoreCase)
+            <=
+            0
+                ? haplotype1 +
+                  "||" +
+                  haplotype2
+
+                : haplotype2 +
+                  "||" +
+                  haplotype1;
+        }
+
+
+        public static string HaplotypeText(
+            IReadOnlyDictionary<string, string> alleles,
+            IEnumerable<string> loci)
+        {
+            return string.Join(
+                "~",
+                loci.Select(
+                    locus =>
+                        alleles.TryGetValue(
+                            locus,
+                            out var allele)
+                            ? allele
+                            : ""));
         }
 
 
