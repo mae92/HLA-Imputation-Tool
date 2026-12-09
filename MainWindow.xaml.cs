@@ -2395,10 +2395,83 @@ namespace HLAImputation
             e.Column.CellStyle = BuildCellStyleForColumn(true, e.PropertyName);
         }
 
-        private void ResultGrid_AutoGeneratingColumn(object sender, DataGridAutoGeneratingColumnEventArgs e)
+        private void ResultGrid_AutoGeneratingColumn(
+            object sender,
+            DataGridAutoGeneratingColumnEventArgs e)
         {
-            if (!IsAlleleProperty(e.PropertyName)) return;
-            e.Column.CellStyle = BuildCellStyleForColumn(false, e.PropertyName);
+            
+            
+            // Manuscript release: hide unwanted result columns.
+            var hiddenColumns = new HashSet<string>(
+                StringComparer.OrdinalIgnoreCase)
+        {
+            "TopDiplotypePercentOfTop15",
+            "PhaseShareOfGenotypePercent",
+            "UnphasedGenotypeFrequency",
+            "UnphasedCompatibleDiplotypeCount",
+            "LeadingPhaseSharePercent",
+            "ShareOfTop15PhasedPercent",
+            "ShareOfTop15UnphasedPercent",
+            "AntigenCorrectAllPossible",
+            "AntigenTotalAllPossible",
+            "AntigenAccuracyAllPossible",
+            "AntigenCorrectInputObserved",
+            "AntigenTotalInputObserved",
+            "AntigenAccuracyInputObserved"
+        };
+
+            if (hiddenColumns.Contains(e.PropertyName))
+            {
+                e.Cancel = true;
+                return;
+            }
+
+            // Preserve existing allele mismatch highlighting.
+            if (IsAlleleProperty(e.PropertyName))
+            {
+                e.Column.CellStyle =
+                    BuildCellStyleForColumn(false, e.PropertyName);
+
+                return;
+            }
+
+            // Match Excel scientific notation:
+            // Four significant figures.
+            var frequencyColumns = new HashSet<string>(
+                StringComparer.OrdinalIgnoreCase)
+            {
+                "FreqH1",
+                "FreqH2",
+                "FreqDip",
+                "Top15FrequencySum"
+            };
+
+            // Match Excel percentage formatting:
+            // Two decimal places.
+            var percentageColumns = new HashSet<string>(
+                StringComparer.OrdinalIgnoreCase)
+            {
+                "ShareOfTop15PhasedPercent",
+                "ShareOfTop15UnphasedPercent"
+            };
+
+            if (e.Column is DataGridTextColumn textColumn)
+            {
+                if (frequencyColumns.Contains(e.PropertyName))
+                {
+                    textColumn.Binding = new Binding(e.PropertyName)
+                    {
+                        StringFormat = "0.000E+00"
+                    };
+                }
+                else if (percentageColumns.Contains(e.PropertyName))
+                {
+                    textColumn.Binding = new Binding(e.PropertyName)
+                    {
+                        StringFormat = "0.00"
+                    };
+                }
+            }
         }
 
         private Style BuildCellStyleForColumn(bool isInput, string propertyName)
@@ -3169,8 +3242,19 @@ namespace HLAImputation
                                                (_imputationWorklist ?? _inputData ?? new List<InputRecord>()).Count);
 
                 int r = 2;
+
+                var hiddenSettings = new HashSet<string>(
+                    StringComparer.OrdinalIgnoreCase)
+                {
+                        "tbTopHaps_TextBoxValue",
+                        "Drb345ReferenceCorrections"
+                };
+
                 foreach (var kv in settings)
                 {
+                    if (hiddenSettings.Contains(kv.Key))
+                        continue;
+
                     wsSettings.Cell(r, 1).Value = kv.Key;
                     wsSettings.Cell(r, 2).Value = kv.Value;
                     r++;
@@ -3290,30 +3374,78 @@ namespace HLAImputation
                 wsUnphasedMismatch.Columns().AdjustToContents();
 
                 // ===========================================================
-                // REMOVE INAPPLICABLE PERCENTAGE COLUMNS
+                // MANUSCRIPT RELEASE: REMOVE UNWANTED RESULT COLUMNS
                 // ===========================================================
-                //
-                // The phased worksheet displays phased ranking and
-                // phase-share percentages.
-                //
-                // The unphased worksheet displays unphased ranking
-                // and leading-phase percentages.
 
-                // Remove unphased-only metrics from phased results.
-
+                // Phased mismatch review
                 RemoveExcelColumns(
                     wsMismatch,
                     "ShareOfTop15UnphasedPercent",
-                    "LeadingPhaseSharePercent");
+                    "LeadingPhaseSharePercent",
+                    "TopDiplotypePercentOfTop15",
+                    "PhaseShareOfGenotypePercent",
+                    "UnphasedGenotypeFrequency",
+                    "UnphasedCompatibleDiplotypeCount",
+                    "AntigenCorrectAllPossible",
+                    "AntigenTotalAllPossible",
+                    "AntigenAccuracyAllPossible",
+                    "AntigenCorrectInputObserved",
+                    "AntigenTotalInputObserved",
+                    "AntigenAccuracyInputObserved"
+                );
 
-                // Remove phased-only metrics from unphased results.
-
+                // Unphased mismatch review
                 RemoveExcelColumns(
                     wsUnphasedMismatch,
                     "ShareOfTop15PhasedPercent",
                     "PhaseShareOfGenotypePercent",
                     "TopDiplotypePercentOfTop15",
-                    "Top15FrequencySum");
+                    "Top15FrequencySum",
+                    "LeadingPhaseSharePercent",
+                    "UnphasedCompatibleDiplotypeCount",
+                    "AntigenCorrectAllPossible",
+                    "AntigenTotalAllPossible",
+                    "AntigenAccuracyAllPossible",
+                    "AntigenCorrectInputObserved",
+                    "AntigenTotalInputObserved",
+                    "AntigenAccuracyInputObserved"
+                );
+
+                // Top 15 phased diplotypes
+                RemoveExcelColumns(
+                    wsTop,
+                    "PhaseShareOfGenotypePercent"
+                );
+
+                // Top 15 unphased genotypes
+                RemoveExcelColumns(
+                    wsTopUnphased,
+                    "LeadingPhaseSharePercent"
+                );
+
+                // ===========================================================
+                // MANUSCRIPT RELEASE: RENAME PERCENTAGE COLUMN HEADERS
+                // ===========================================================
+
+                // Phased mismatch review
+                foreach (var cell in wsMismatch.Row(1).CellsUsed())
+                {
+                    if (cell.GetString() == "ShareOfTop15PhasedPercent")
+                    {
+                        cell.Value = "PercentOfTop15";
+                    }
+                }
+
+                // Unphased mismatch review
+                foreach (var cell in wsUnphasedMismatch.Row(1).CellsUsed())
+                {
+                    if (cell.GetString() == "ShareOfTop15UnphasedPercent")
+                    {
+                        cell.Value = "PercentOfTop15";
+                    }
+                }
+
+
 
                 // ===========================================================
                 // FINAL WORKSHEET ORDER

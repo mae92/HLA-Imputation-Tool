@@ -16,11 +16,11 @@
                        Margin="10,0"
                        VerticalAlignment="Center"/>
 
-            <Button Content="Single Sample Upload" Width="130" Margin="20,15,10,15" Click="SingleSample_Click"/>
-            <Button Content="Batch Upload (CSV)" Width="120" Margin="10,15,10,15" Click="UploadCsv_Click"/>
+            <Button Content="Single Sample Entry" Width="145" Margin="20,15,10,15" Click="SingleSample_Click"/>
+            <Button Content="Batch Upload (.csv)" Width="120" Margin="10,15,10,15" Click="UploadCsv_Click"/>
             <Button Content="Run Imputation" Width="120" Margin="10,15,10,15" Click="Run_Click"/>
             <Button Content="Export Excel" Width="120" Margin="10,15,10,15" Click="Export_Click"/>
-
+            
             <!-- Spacer -->
             <Grid HorizontalAlignment="Stretch"/>
 
