@@ -4,5 +4,6 @@ obj/
 *.exe
 *.pdb
 *.user
+*_Source.txt
 Reference/A-C-B-DRB-DQ-DP_Haplotypes_Dataframe.csv
 Reference

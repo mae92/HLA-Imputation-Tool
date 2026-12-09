@@ -7,9 +7,8 @@
         MinWidth="950"
         MinHeight="650"
         WindowStartupLocation="CenterOwner"
-        AllowDrop="True"
-        DragOver="Window_DragOver"
-        Drop="Window_Drop">
+        AllowDrop="False">
+
 
     <DockPanel Margin="12">
 
@@ -282,6 +281,10 @@
                 </ScrollViewer>
             </TabItem>
 
+            <!--
+MANUSCRIPT RELEASE:
+Report importing is temporarily disabled.
+Retained for future development.
             <TabItem Header="Import Report">
                 <Grid Margin="12">
                     <Grid.RowDefinitions>
@@ -350,6 +353,17 @@
                              FontFamily="Consolas"/>
                 </Grid>
             </TabItem>
+            -->
+
+            <!--
+            Manuscript release:
+            Preserve the ExtractedTextBox control required by the
+            existing C# code while keeping report importing hidden.
+            -->
+         <TextBox x:Name="ExtractedTextBox"
+         Visibility="Collapsed"
+         IsReadOnly="True" />
+
 
         </TabControl>
     </DockPanel>
