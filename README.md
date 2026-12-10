@@ -2,110 +2,119 @@
 
 <img width="1672" height="941" alt="Overview Diagram v2" src="https://github.com/user-attachments/assets/6450dcf1-93e0-4d98-8b72-8d0f453dd80e" />
 
+**HLA Imputation Tool v1.1** is a locally deployable Windows application for haplotype-frequency-based imputation of extended HLA genotypes. It supports batch CSV processing and single-sample entry, phased diplotype ranking, independent unphased genotype ranking, and Excel quality-control reporting.
 
-HLA Imputation Tool is a locally deployable Windows application for haplotype-frequency-based imputation of extended HLA genotypes.
-
-This README separates:
-
-1. **Validated / Published Functionality** — the one-field molecular workflow evaluated in the manuscript.
-2. **Additional Functionality Under Development** — broader capabilities implemented in the repository but not covered by the manuscript validation metrics.
-
-> **Research use only**
->
-> Imputed HLA genotypes are probabilistic estimates. They are not equivalent to directly observed high-resolution typing and must not replace NGS or another validated typing method.
+> **Research use only.** Imputed HLA assignments are estimates based on reference haplotypes and their frequencies. They are not equivalent to directly observed high-resolution typing and must not replace NGS or another validated typing method. The manuscript's validation metrics apply only to the specific workflow described below, not to every available configuration or to the new unphased ranking.
 
 ## Availability
 
 - **Source code:** https://github.com/mae92/HLA-Imputation-Tool
 - **Executable and distribution materials:** https://zenodo.org/records/21414456
 
----
+## Install and run
 
-# Validated / Published Functionality
+1. Obtain the software package and extract it to a writable folder on Windows.
+2. Keep the executable and its **Reference** folder together. Do not move only the executable to a different directory.
+3. Launch the HLA Imputation Tool executable. If `Reference\hapref.sqlite` is absent or outdated, allow the application to rebuild it from the bundled reference CSV. Keep the reference CSV and conversion tables available.
+4. Select **Batch Upload (.csv)** to load a CSV or **Single Sample Entry** to enter one record.
+5. Choose the input type, resolution, loci, and matching settings. Select **Run Imputation**.
+6. Review the results and **QC Summary**, then select **Export Excel** to save the workbook.
 
-## Validated Workflow
+### Build from source
 
-The manuscript evaluated:
+The application uses Windows Presentation Foundation (WPF), targeting **.NET 8.0 for Windows**. The repository identifies **ClosedXML 0.105.0** and **Microsoft.Data.Sqlite 8.0.5** as dependencies.
 
-| Setting | Validated configuration |
+```bash
+git clone https://github.com/mae92/HLA-Imputation-Tool.git
+cd HLA-Imputation-Tool
+dotnet restore
+dotnet build --configuration Release
+```
+
+Build and run on Windows with the .NET 8 SDK and required desktop runtime. Keep reference resources in the locations expected by the application. The source checkout and distributed executable should correspond to the same release.
+
+## Input
+
+For batch processing, use a **comma-separated CSV** with one record per row and a header row. The expected fields are:
+
+```text
+TxID,Ethnicity,PatType,a1,a2,b1,b2,c1,c2,drb1,drb2,drb31,drb32,drb41,drb42,drb51,drb52,dqa1,dqa2,dqb1,dqb2,dpa1,dpa2,dpb1,dpb2
+```
+
+- `TxID`: sample identifier.
+- `Ethnicity`: optional reference-population category; the current loader uses this header rather than `Race`.
+- `PatType`: descriptive sample metadata.
+- Paired locus columns: supplied HLA values; leave unknown values blank. DRB3, DRB4, and DRB5 are combined into the DRB345 output locus.
+- For molecular mode, use supported HLA allele notation, such as `A*24:02`. For serological mode, choose **Serological** in the application and provide supported antigen values.
+- Avoid commas inside individual CSV fields.
+
+**Single Sample Entry** provides fields for the sample ID, optional ethnicity and patient type, and HLA typing. It also supports separate DRB3, DRB4, and DRB5 entries.
+
+## Recommended manuscript-evaluated configuration
+
+The published/manuscript evaluation used the following **molecular one-field strict-matching workflow**:
+
+| Setting | Evaluated configuration |
 |---|---|
 | Input type | Molecular |
-| Input resolution | One-field |
-| Principal input loci | HLA-A, -B, -C, -DRB1, -DQB1 |
-| Matching | `Must Match Input` |
-| Iteration | Disabled |
-| Validation records | 11,551 |
-| Reference result | Two-field NGS typing |
+| Resolution | One-field |
+| Principal selected loci | HLA-A, -B, -C, -DRB1, -DQB1 |
+| Matching | Must Match Input (strict) |
+| Iterative search | Off |
+| Evaluation records | 11,551 |
+| Comparison | Two-field NGS typing |
 
-The software returns extended assignments for HLA-A, -B, -C, -DRB1/3/4/5, -DQA1/-DQB1, and -DPA1/-DPB1.
+Under **Must Match Input**, an eligible diplotype must reproduce the selected input loci at one-field resolution; otherwise, that sample may fail. The imputation can return assignments at additional loci, including DRB3/4/5, DQA1, DPA1, and DPB1.
 
-Under `Must Match Input`, a candidate diplotype must reproduce every selected input locus at one-field resolution. If no candidate satisfies all selected loci, the record fails rather than returning a knowingly mismatched genotype.
+### Reference frequencies and ranking
 
-## Reference Framework
+The application searches reference haplotypes represented in two-field G-group form and uses population-specific frequency columns (`AFA`, `API`, `CAU`, `HIS`, `NAM`). When an input category is available, its panel is attempted first, followed as needed by a five-panel average and a highest-frequency fallback. These labels choose frequency panels; they do **not** infer genetic ancestry.
 
-The validated algorithm uses NMDP haplotypes represented in two-field G-group format with frequencies for multiple United States population categories.
+Eligible **phased diplotypes** are ranked by the product of the two haplotype frequency weights:
 
-When a recorded category is available, the corresponding frequency panel is used. Otherwise, frequencies are averaged across `AFA`, `API`, `CAU`, `HIS`, and `NAM`. If suitable candidates remain unavailable, the highest frequency observed in any panel can be used.
+`DiplotypeFrequency = Haplotype1Frequency × Haplotype2Frequency`
 
-Population-category labels select frequency panels and are not genetically inferred ancestry.
+The **unphased** calculation is distinct: it groups eligible phased diplotypes by their identical **complete nine-locus unordered genotype** (A, B, C, DRB1, DRB345, DQA1, DQB1, DPA1, DPB1), sums the diplotype weights within each group, and ranks those groups independently. Consequently, the highest-ranked phased diplotype and highest-ranked unphased genotype need not represent the same genotype.
 
-## Validated Input
+`PercentOfTop15` is the candidate's percentage of the total weight among the **top 15 results of that ranking type**, not a calibrated probability of correctness.
 
-Use the distributed CSV template. For the principal validated configuration, provide one-field molecular values for:
+## Other available settings
 
-```text
-TxID	Ethnicity	PatType	a1	a2	b1	b2	c1	c2	drb1	drb2	drb31	drb32	drb41	drb42	drb51	drb52	dqa1	dqa2	dqb1	dqb2	dpa1	dpa2	dpb1	dpb2
-```
+The current release also provides:
 
-Example:
+- **Raw, one-field, and two-field molecular handling**, with optional supported G-group conversion.
+- **Serological input conversion** for A, B, C, DRB1, and DQB1, including ambiguous-input expansion (up to 50 candidate variants per base record).
+- **Allow Mismatch**, which prioritizes the lowest observed one-field mismatch count and then frequency weight.
+- **Iterative search**, which progressively relaxes enabled loci from the end of the configured search order while protecting the first three positions.
+- **Configurable locus selection and search order**.
+- **Batch and single-sample entry**.
 
-```text
-TxID	Ethnicity	PatType	a1	a2	b1	b2	c1	c2	drb1	drb2	drb31	drb32	drb41	drb42	drb51	drb52	dqa1	dqa2	dqb1	dqb2	dpa1	dpa2	dpb1	dpb2
-1	    CAU	  Kidney	3	      3201	B44:02	B*44:02	                DRB1*01:01	DRB1*07:01	DRB4*01:01P		            DQB1*02:02	DQB1*05:01	DQA1*01:01	DQA1*02	    DPB1*04:01P	DPB1*10:01P	DPA1*01:03	DPA1*02:01
-2	    API		        A*24:02	26	  15:07	  B*46	  C*01:02	C*03:03	14:03	      15	        DRB3*0101	    DRB5*01:01		
-```
+These options are available in the application, but the manuscript's strict one-field concordance figures must **not** be attributed to these other configurations or to independently ranked unphased results without separate evaluation.
 
-## Validated Algorithm
+## Excel export: version 1.1
 
-1. Parse, clean, and normalize input.
-2. Convert supported values to the reference representation.
-3. Identify compatible reference haplotypes.
-4. Apply the applicable population-frequency strategy.
-5. Construct candidate diplotypes.
-6. Require one-field agreement at every selected input locus.
-7. Rank compatible candidates using: F_haplotype1 × F_haplotype2 = F_estimate_diplotype
-8. Export the selected genotype and QC information.
+The current export contains **eight worksheets**:
 
-The ranking score is not a calibrated probability of correctness.
+| Worksheet | Contents |
+|---|---|
+| **Run Settings** | Configuration, ranking definitions, and run metadata. |
+| **QC Report** | Success and concordance summaries with phased and unphased columns. |
+| **Raw Input** | Loaded input values and metadata. |
+| **Transformed Input** | Normalized/resolution-transformed input displayed at export time. |
+| **Mismatch Review - Phased** | Selected phased result per sample, allele fields, frequency weights, mismatch and success details, and `CleaningSummary`. |
+| **Mismatch Review - Unphased** | Highest-ranked unphased genotype represented by a compatible phased pairing, with aggregate genotype frequency and diagnostics. |
+| **Top 15 - Phased** | Up to 15 phased diplotypes per sample, haplotypes, frequencies, ranks, and relative top-15 percentages. |
+| **Top 15 Unphased** | Up to 15 complete unphased genotypes per sample, aggregate weights, compatible phased counts, representative haplotypes, and percentages. |
 
-## Running the Validated Workflow
+Review `FailureReason`, `Success`, `Mismatch`, `EthnicityStrategyUsed`, and `CleaningSummary` in the mismatch-review worksheets. Red allele highlighting flags differences from available cleaned input values; inferred values at untyped loci can also be highlighted. QC concordance measures agreement with supplied typing under the report's comparison rules, not independent clinical validity.
 
-1. Load the CSV.
-2. Select molecular input.
-3. Select one-field resolution.
-4. Select A, B, C, DRB1, and DQB1.
-5. Select `Must Match Input`.
-6. Disable iterative searching.
-7. Run the imputation.
-8. Review transformed input, mismatches, and failed records.
-9. Export and retain the workbook.
+For complete output-column definitions, input instructions, and interpretation guidance, see the **HLA Imputation Tool v1.1 Usage Guide** included with the release.
 
-## Validated QC and Export
+## Manuscript evaluation summary
 
-The manuscript describes:
+The following figures are from the manuscript-evaluated **strict molecular one-field workflow**; they are **not** v1.1 unphased validation results.
 
-1. **Raw Input**
-2. **Transformed Input**
-3. **Imputed Output**
-4. **Mismatch Review**
-5. **QC Report**
-6. **Run Settings**
-
-The user interface supports synchronized review of corresponding input and output records and visual highlighting of allele mismatches.
-
-## Validation Summary
-
-| Locus or locus group | Two-field concordance |
+| Locus or group | Two-field concordance |
 |---|---:|
 | HLA-A | 94.4% |
 | HLA-B | 92.7% |
@@ -116,193 +125,62 @@ The user interface supports synchronized review of corresponding input and outpu
 | HLA-DQA1 | 95.8% |
 | Overall non-DP concordance | 92.4% |
 
-The A/B/C/DRB1/DQB1 configuration completed 11,547 of 11,551 attempted records.
+The A/B/C/DRB1/DQB1 configuration completed **11,547 of 11,551** attempted records.
 
-## DP Limitation
+### DP performance in the evaluated data
 
 | Input condition | DPA1 | DPB1 |
 |---|---:|---:|
 | No DP input | 77.7% | 47.6% |
 | One-field DPB1 included | 93.7% | 88.9% |
 
-Without DP input, DPB1 concordance was substantially lower than concordance at the evaluated non-DP loci. Adding one-field DPB1 changes the task to refinement within a known DPB1 first-field family.
+Adding one-field DPB1 changes the task to refinement within a known DPB1 first-field family. Do not rely on imputed DPA1 or DPB1 when direct DP typing is required.
 
-Do not rely on imputed DPA1/DPB1 when direct DP typing is required.
+### Validation limitations
 
-## Validation Limitations
+- Internal single-center evaluation using simulated one-field inputs derived from NGS typing.
+- No independent external validation or head-to-head same-cohort comparator analysis.
+- Population category was unavailable for approximately half the records, and some strata were small.
+- Performance varied by locus; DP results require particular caution.
+- Clinical outcomes, antibody classification, and downstream molecular-mismatch agreement were not validated.
+- Serological input, permissive matching, iterative fallback, and the v1.1 unphased ranking are not covered by the quoted concordance figures.
 
-- Internal, single-center evaluation
-- Simulated one-field input generated from NGS typing
-- No independent external validation
-- Missing population-category information for approximately half of records
-- Small population strata
-- Locus-dependent performance
-- No validation of clinical outcomes
-- No validation of antibody classification
-- No validation of downstream molecular-mismatch agreement
-- No head-to-head same-cohort comparator analysis
+## Quality-control checklist
 
----
+Before using or reporting results:
 
-# Additional Functionality Under Development
+1. Record input type, resolution, selected loci, search order, and matching mode.
+2. Confirm whether iterative search and G-group conversion were enabled.
+3. Inspect Raw Input and Transformed Input.
+4. Review failed records, mismatch highlighting, and `CleaningSummary`.
+5. Review phased and unphased results separately; do not treat top-15 percentages as posterior probabilities.
+6. Review QC evaluability and serological coverage before interpreting concordance percentages.
+7. Retain the complete exported workbook and state whether the analysis used the manuscript-evaluated configuration or another available mode.
 
-The following capabilities are implemented in the repository or actively being developed. They are **outside the manuscript-validated workflow** and must not be assigned the concordance values reported above unless separately evaluated.
+## Citation
 
-## Additional Input Handling
+**Software:** Use the exact citation supplied by the applicable Zenodo release: https://zenodo.org/records/21414456
 
-Implemented pathways include:
+**Manuscript:**
 
-- Serologic input conversion
-- Raw, one-field, and two-field molecular handling
-- Resolution reduction
-- G-group conversion where supported
-- Expanded normalization and cleaning
-- Single-record and batch processing
-- Configurable input-locus combinations
+> Ellison MA, Xu Q, Zeevi A. *HLA Imputation Tool: a locally deployable application for batch imputation of extended HLA genotypes from one-field molecular typing.* Manuscript under review.
 
-Serologic conversion is implemented for HLA-A, -B, -C, -DRB1, and -DQB1. Ambiguous antigens can expand into multiple molecular candidates, with an implementation limit of 50 variants per base record.
+**NMDP reference:**
 
-Serologic-input accuracy was not established by the manuscript.
+> Gragert L, Madbouly A, Bashyal P, Wadsworth K, Kempenich J, Bolon Y-T, Maiers M. Classical HLA allele and haplotype frequency estimates in US populations. *Human Immunology.* 2026;87:111792.
 
-## Additional Matching Modes
-
-### Permissive Matching
-
-Permissive matching can return candidates that do not reproduce every selected input locus.
-
-Candidates are selected by:
-
-1. Lowest mismatch count
-2. Highest frequency-product score among candidates with that mismatch count
-
-Every permissive result should be reviewed in **Mismatch Review**.
-
-### Iterative Fallback
-
-Optional iteration removes enabled loci from the end of the configured search order while preserving the first three search positions. The search retries until a result is found or only the protected positions remain.
-
-Search order therefore affects iterative results. Iterative performance was not evaluated in the manuscript.
-
-## Additional Audit Functionality
-
-The current repository adds a seventh export sheet:
-
-7. **Cleaning Audit**
-
-This sheet records per-record cleaning and normalization actions. Retain it with the other output sheets when using development functionality.
-
-## DRB3/4/5 Handling
-
-The implementation distinguishes blank values from explicit absent-copy notation.
-
-- Blank fields can represent unavailable or hemizygous information.
-- Explicit absent-copy notation may be interpreted according to locus context.
-- Internal absent-copy values can use an `DRBX*NNNN` placeholder.
-- Cleaning actions are recorded for review.
-
-Inspect transformed values and audit messages whenever DRB3, DRB4, or DRB5 is included.
-
-## Development-Feature Cautions
-
-- Additional modes require separate validation.
-- Serologic conversion adds ambiguity before imputation.
-- Permissive matching may not preserve every submitted allele.
-- Iterative fallback depends on locus order.
-- Conversion success does not establish biological correctness.
-- Completion does not establish concordance.
-- Repository functionality may change as development continues.
-
----
-
-# Installation
-
-## Executable
-
-Download the executable and associated resources from:
-
-https://zenodo.org/records/21414456
-
-Keep the executable and required reference resources together.
-
-## Build from Source
-
-The repository contains a Windows Presentation Foundation application targeting:
-
-```text
-.NET 8.0 for Windows
-```
-
-Identified dependencies include:
-
-```text
-ClosedXML 0.105.0
-Microsoft.Data.Sqlite 8.0.5
-```
-
-```bash
-git clone https://github.com/mae92/HLA-Imputation-Tool.git
-cd HLA-Imputation-Tool
-dotnet restore
-dotnet build --configuration Release
-```
-
-Reference resources must remain in the locations expected by the application.
-
-# Quality-Control Checklist
-
-Before interpreting results:
-
-- Confirm input type and resolution.
-- Confirm selected loci and search order.
-- Confirm strict or permissive matching.
-- Confirm whether iteration was enabled.
-- Inspect transformed values.
-- Review cleaning actions.
-- Review mismatches and failures.
-- Confirm the population-frequency setting.
-- Retain the complete workbook.
-- Report whether the analysis used validated or development functionality.
-
-# Citation
-
-## Software
-
-Use the exact release citation exported from:
-
-https://zenodo.org/records/21414456
-
-## Manuscript
-
-```text
-Ellison MA, Xu Q, Zeevi A. HLA Imputation Tool: a locally deployable
-application for batch imputation of extended HLA genotypes from one-field
-molecular typing. Manuscript under review.
-```
-
-## NMDP Reference
-
-```text
-Gragert L, Madbouly A, Bashyal P, Wadsworth K, Kempenich J, Bolon Y-T,
-Maiers M. Classical HLA allele and haplotype frequency estimates in US
-populations. Human Immunology. 2026;87:111792.
-```
-
-# Authors
+## Authors
 
 - Mitchell Ellison — co-first and corresponding author
 - Qingyong Xu — co-first author
 - Adriana Zeevi
 
-University of Pittsburgh Medical Center  
-Histocompatibility Laboratory  
-Pittsburgh, Pennsylvania, USA
+University of Pittsburgh Medical Center Histocompatibility Laboratory, Pittsburgh, Pennsylvania, USA.
 
-# Contributing
+## Contributing
 
-Contributions should preserve reproducibility, per-record auditability, strict-mode behavior, compatibility with distributed templates, and separation of parsing, normalization, searching, ranking, QC, and export.
+Contributions should preserve reproducibility, per-record auditability, strict-mode behavior, distributed-template compatibility, and separation of parsing, normalization, search, ranking, QC, and export. Do not submit protected health information in public issues.
 
-New functionality should be clearly labeled as validated, experimental, or under development. Do not submit protected health information to public issues.
+## Disclaimer
 
-# Disclaimer
-
-HLA Imputation Tool is research software. Users are responsible for validating performance for their intended workflow, reviewing all QC information, and distinguishing validated settings from additional development functionality. Imputed assignments must not be represented as directly observed typing or used as the sole basis for clinical decisions.
+HLA Imputation Tool is research software. Users are responsible for validating performance for their intended workflow and reviewing QC information. Imputed assignments must not be represented as directly observed typing or used as the sole basis for clinical decisions.
