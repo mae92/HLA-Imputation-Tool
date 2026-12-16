@@ -1,7 +1,9 @@
-﻿
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Diagnostics;
+using System.IO;
+using System.Text;
 using HLAImputation.Models;
 
 namespace HLAImputation.Services
@@ -9,6 +11,18 @@ namespace HLAImputation.Services
     public sealed class ImputationEngine
     {
         private readonly ReferenceStore _store;
+
+        // TEMPORARY DIAGNOSTICS: writes to %TEMP%\HLAImputationTiming.log
+        private static readonly object TimingLogLock = new object();
+        private static void TimingLog(string message)
+        {
+            lock (TimingLogLock)
+            {
+                File.AppendAllText(
+                    Path.Combine(Path.GetTempPath(), "HLAImputationTiming.log"),
+                    DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + " " + message + Environment.NewLine);
+            }
+        }
 
         // ===========================================================
         // UNPHASED GENOTYPE AGGREGATION
@@ -157,6 +171,8 @@ namespace HLAImputation.Services
                 ethnicityStrategyUsed =
                     attempt.Label;
 
+                TimingLog($"START TxID={input.TxID} tier={attempt.Column} strict={MustMatchInput} maxHaps={MaxHaplotypes} loci={string.Join(",", UseLocus.Where(x => x.Value).Select(x => x.Key))}");
+                var retrievalTimer = Stopwatch.StartNew();
                 var candidates =
                     _store.QueryTopHaplotypesForColumn(
                         transformed,
@@ -164,6 +180,8 @@ namespace HLAImputation.Services
                         useLocus: UseLocus,
                         topN: MaxHaplotypes,
                         freqCol: attempt.Column);
+                retrievalTimer.Stop();
+                TimingLog($"RETRIEVAL tier={attempt.Column} seconds={retrievalTimer.Elapsed.TotalSeconds:F3} candidates={candidates?.Count ?? 0}");
 
                 if (candidates == null ||
                     candidates.Count == 0)
@@ -176,11 +194,14 @@ namespace HLAImputation.Services
                     continue;
                 }
 
+                var sortTimer = Stopwatch.StartNew();
                 candidates =
                     candidates
                         .OrderByDescending(
                             h => h.Frequency)
                         .ToList();
+                sortTimer.Stop();
+                TimingLog($"SORT seconds={sortTimer.Elapsed.TotalSeconds:F3}");
 
                 bool singleHaplotypeCandidate =
                     candidates.Count == 1;
@@ -188,12 +209,15 @@ namespace HLAImputation.Services
                 // This method now produces both:
                 // 1. Top 15 phased diplotypes
                 // 2. Top 15 unphased genotype groups
+                var rankingTimer = Stopwatch.StartNew();
                 var rankedSet =
                     FindRankedPhasedAndUnphasedResults(
                         transformed,
                         candidates,
                         phasedKeep: 15,
                         unphasedKeep: 15);
+                rankingTimer.Stop();
+                TimingLog($"RANKING TOTAL seconds={rankingTimer.Elapsed.TotalSeconds:F3} phasedTop={rankedSet.Top15.Count} unphasedTop={rankedSet.Top15Unphased.Count}");
 
                 if (rankedSet.Top15.Count == 0)
                 {
@@ -383,20 +407,99 @@ namespace HLAImputation.Services
             int bestMismatch =
                 int.MaxValue;
 
+            // Input allele count is constant across all diplotypes for this sample.
+            int inputAlleleCount = CountInputAlleles(input);
             int candidateCount =
                 candidates.Count;
+
+            // Cache the nine full-resolution alleles for each candidate once.
+            // The public BuildUnphasedKey method and its output format stay unchanged.
+            var cachedAlleles = new string[candidateCount][];
+            for (int k = 0; k < candidateCount; k++)
+            {
+                var row = new string[activeLoci.Count];
+                for (int locusIndex = 0; locusIndex < activeLoci.Count; locusIndex++)
+                    row[locusIndex] = candidates[k].Alleles.TryGetValue(activeLoci[locusIndex], out var allele)
+                        ? allele ?? "" : "";
+                cachedAlleles[k] = row;
+            }
+            string[] keyPrefixes = activeLoci.Select(locus => locus + "=").ToArray();
+            var loopTimer = Stopwatch.StartNew();
+            long evaluatedPairs = 0;
+            long acceptedPairs = 0;
+            long unphasedTicks = 0;
+            TimingLog($"PAIR SEARCH START candidates={candidateCount} theoreticalPairs={(long)candidateCount * (candidateCount + 1) / 2:N0}");
+
+            // Strict mode: build inverted one-field allele indexes once.
+            // For each h1, a compatible h2 must supply every input allele
+            // not already present in h1. Bitsets preserve all valid pairs.
+            // Allow-mismatch mode retains its original exhaustive search.
+            var strictRequirements = new List<(string Locus, string Allele)>();
+            var strictMasks = new Dictionary<(string Locus, string Allele), System.Collections.BitArray>();
+            if (MustMatchInput)
+            {
+                foreach (var locus in SearchOrder)
+                {
+                    if (!UseLocus.TryGetValue(locus, out bool enabled) || !enabled ||
+                        !input.Loci.TryGetValue(locus, out var inputAlleles))
+                        continue;
+
+                    foreach (var allele in inputAlleles)
+                    {
+                        if (string.IsNullOrWhiteSpace(allele)) continue;
+                        var requirement = (Locus: locus, Allele: OneField(allele));
+                        if (!strictMasks.ContainsKey(requirement))
+                        {
+                            strictRequirements.Add(requirement);
+                            strictMasks[requirement] = new System.Collections.BitArray(candidateCount);
+                        }
+                    }
+                }
+
+                for (int k = 0; k < candidateCount; k++)
+                {
+                    foreach (var requirement in strictRequirements)
+                    {
+                        if (candidates[k].Alleles.TryGetValue(requirement.Locus, out var value) &&
+                            OneField(value) == requirement.Allele)
+                            strictMasks[requirement][k] = true;
+                    }
+                }
+            }
 
             for (int i = 0;
                  i < candidateCount;
                  i++)
             {
+                if (i > 0 && i % 1000 == 0)
+                    TimingLog($"PAIR PROGRESS i={i}/{candidateCount} seconds={loopTimer.Elapsed.TotalSeconds:F1} evaluated={evaluatedPairs:N0} accepted={acceptedPairs:N0} uniqueGenotypes={unphasedGroups.Count:N0} unphasedSeconds={unphasedTicks * 1.0 / Stopwatch.Frequency:F2}");
                 Haplotype h1 =
                     candidates[i];
+
+                System.Collections.BitArray? eligiblePartners = null;
+                if (MustMatchInput)
+                {
+                    foreach (var requirement in strictRequirements)
+                    {
+                        if (h1.Alleles.TryGetValue(requirement.Locus, out var value) &&
+                            OneField(value) == requirement.Allele)
+                            continue;
+
+                        if (eligiblePartners == null)
+                            eligiblePartners = (System.Collections.BitArray)strictMasks[requirement].Clone();
+                        else
+                            eligiblePartners.And(strictMasks[requirement]);
+                    }
+                }
 
                 for (int j = i;
                      j < candidateCount;
                      j++)
                 {
+                    // The original mismatch calculation remains the final authority.
+                    if (eligiblePartners != null && !eligiblePartners[j])
+                        continue;
+                    evaluatedPairs++;
                     Haplotype h2 =
                         candidates[j];
 
@@ -438,77 +541,67 @@ namespace HLAImputation.Services
                         continue;
                     }
 
-                    var result =
-                        new DiplotypeResult
-                        {
-                            TxID =
-                                input.TxID,
+                    acceptedPairs++;
+                    // The frequency formula is unchanged: H1 * H2.
+                    double pairFrequency = h1.Frequency * h2.Frequency;
 
-                            Ethnicity =
-                                input.Ethnicity,
+                    // Only the best phasedKeep entries need DiplotypeResult objects.
+                    // Equal-frequency ties preserve the original encounter order.
+                    bool qualifiesForPhasedTop = phasedKeep > 0 &&
+                        (topPhased.Count < phasedKeep ||
+                         pairFrequency > topPhased[topPhased.Count - 1].FreqDip);
 
-                            PatType =
-                                input.PatType,
-
-                            H1 =
-                                h1,
-
-                            H2 =
-                                h2,
-
-                            MismatchCount =
-                                mismatch,
-
-                            NumberInputAlleles =
-                                CountInputAlleles(input)
-                        };
-
-                    // Maintain the independently ranked Top 15 phased results.
-                    InsertTop(
-                        topPhased,
-                        result,
-                        phasedKeep);
-
-                    // Convert this accepted phased diplotype into a
-                    // canonical unphased genotype.
-                    string unphasedKey =
-                        BuildUnphasedKey(
-                            result,
-                            activeLoci);
+                    // Every accepted pair still contributes to the complete
+                    // nine-locus unphased genotype frequency distribution.
+                    long unphasedStart = Stopwatch.GetTimestamp();
+                    string unphasedKey = BuildUnphasedKeyFast(
+                        cachedAlleles[i], cachedAlleles[j], keyPrefixes);
 
                     if (!unphasedGroups.TryGetValue(
                             unphasedKey,
                             out UnphasedGenotypeAccumulator? accumulator))
                     {
-                        accumulator =
-                            new UnphasedGenotypeAccumulator
-                            {
-                                Key =
-                                    unphasedKey
-                            };
-
-                        unphasedGroups[unphasedKey] =
-                            accumulator;
+                        accumulator = new UnphasedGenotypeAccumulator
+                        {
+                            Key = unphasedKey
+                        };
+                        unphasedGroups[unphasedKey] = accumulator;
                     }
 
-                    // Preserve the existing application formula:
-                    //
-                    // Diplotype frequency =
-                    // haplotype 1 frequency * haplotype 2 frequency
-                    accumulator.FrequencySum += result.FreqDip;
-
+                    accumulator.FrequencySum += pairFrequency;
                     accumulator.CompatiblePhasedDiplotypeCount++;
 
+                    bool qualifiesAsRepresentative =
+                        accumulator.RepresentativeDiplotype == null ||
+                        pairFrequency > accumulator.RepresentativeDiplotype.FreqDip;
 
-                    if (accumulator.RepresentativeDiplotype == null ||
-                        result.FreqDip >
-                        accumulator.RepresentativeDiplotype.FreqDip)
+                    // Allocate a result only if it will actually be retained.
+                    // The same instance is reused if both rankings need it.
+                    if (qualifiesForPhasedTop || qualifiesAsRepresentative)
                     {
-                        accumulator.RepresentativeDiplotype =
-                            result;
+                        var result = new DiplotypeResult
+                        {
+                            TxID = input.TxID,
+                            Ethnicity = input.Ethnicity,
+                            PatType = input.PatType,
+                            H1 = h1,
+                            H2 = h2,
+                            MismatchCount = mismatch,
+                            NumberInputAlleles = inputAlleleCount
+                        };
+
+                        if (qualifiesForPhasedTop)
+                            InsertTop(topPhased, result, phasedKeep);
+
+                        if (qualifiesAsRepresentative)
+                            accumulator.RepresentativeDiplotype = result;
                     }
+                    unphasedTicks += Stopwatch.GetTimestamp() - unphasedStart;
                 }
             }
+            loopTimer.Stop();
+            TimingLog($"PAIR SEARCH DONE seconds={loopTimer.Elapsed.TotalSeconds:F3} evaluated={evaluatedPairs:N0} accepted={acceptedPairs:N0} uniqueGenotypes={unphasedGroups.Count:N0} unphasedSeconds={unphasedTicks * 1.0 / Stopwatch.Frequency:F3}");
+            var finalizationTimer = Stopwatch.StartNew();
 
             var topUnphasedAccumulators =
                 unphasedGroups.Values
@@ -562,6 +655,8 @@ namespace HLAImputation.Services
                 x => x.Value.FrequencySum,
                 StringComparer.OrdinalIgnoreCase);
 
+            finalizationTimer.Stop();
+            TimingLog($"FINALIZATION seconds={finalizationTimer.Elapsed.TotalSeconds:F3}");
             return new ImputationCandidateSet
             {
                 Best = topPhased.FirstOrDefault(),
@@ -606,6 +701,27 @@ namespace HLAImputation.Services
             }
         }
 
+
+        // Private fast path for the millions of pairwise genotype keys.
+        // Exactly the same nine-locus string as BuildUnphasedKey, including
+        // SearchOrder, separators and ordinal-ignore-case allele ordering.
+        private static string BuildUnphasedKeyFast(
+            string[] first, string[] second, string[] prefixes)
+        {
+            var builder = new StringBuilder(220);
+            for (int locusIndex = 0; locusIndex < prefixes.Length; locusIndex++)
+            {
+                if (locusIndex != 0) builder.Append('|');
+                builder.Append(prefixes[locusIndex]);
+                string a = first[locusIndex];
+                string b = second[locusIndex];
+                if (StringComparer.OrdinalIgnoreCase.Compare(a, b) <= 0)
+                    builder.Append(a).Append('/').Append(b);
+                else
+                    builder.Append(b).Append('/').Append(a);
+            }
+            return builder.ToString();
+        }
 
         public static string BuildUnphasedKey(
             DiplotypeResult diplotype,
