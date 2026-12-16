@@ -24,7 +24,7 @@
   <ItemGroup>
     <None Remove="Logo\pitt_seal_white_center.png" />
     <None Remove="Logo\upmc-logo-white.png" />
-    <None Remove="Reference\Allele-to-serology reference 11202026.csv" />
+    <None Remove="Reference\Allele-to-serology reference_2008_holdsworth_exp_assigned.csv" />
     <None Remove="Reference\Antigen_to_OneFieldMol_Final_02192024.csv" />
     <None Remove="Reference\g-group_conversion_table.csv" />
     <None Remove="tessdata\eng.traineddata" />
@@ -53,7 +53,7 @@
 			<ExcludeFromSingleFile>true</ExcludeFromSingleFile>
 		</Content>
 
-		<Content Include="Reference\Allele-to-serology reference 11202026.csv">
+		<Content Include="Reference\Allele-to-serology reference_2008_holdsworth_exp_assigned.csv">
 			<CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
 			<CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
 			<ExcludeFromSingleFile>true</ExcludeFromSingleFile>

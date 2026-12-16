@@ -1,5 +1,4 @@
-﻿
-using HLAImputation.Models;
+﻿using HLAImputation.Models;
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -1061,6 +1060,9 @@ namespace HLAImputation.Services
             int excludedTotal = 0;
             foreach (string locus in SerologyQcLoci)
             {
+                // TEMP DISABLED: red-marked allele-level rows, display only.
+                // Keep all loci in the coverage totals below.
+                bool showLocus = locus != "DQA1" && locus != "DPB1" && locus != "DPA1";
                 int correct = 0, evaluable = 0, observed = 0, excluded = 0;
                 foreach (var sample in comparisons)
                 {
@@ -1073,11 +1075,13 @@ namespace HLAImputation.Services
                 observedTotal += observed;
                 evaluableTotal += evaluable;
                 excludedTotal += excluded;
-                sb.AppendLine($"{locus}: {FormatQcCount(correct, evaluable)}");
+                if (showLocus)
+                    sb.AppendLine($"{locus}: {FormatQcCount(correct, evaluable)}");
             }
 
             AppendSerologySampleTable(sb, comparisons, strict: true);
-            AppendSerologySampleTable(sb, comparisons, strict: false);
+            // TEMP DISABLED: red-marked partial serology table. Uncomment to restore.
+            // AppendSerologySampleTable(sb, comparisons, strict: false);
 
             sb.AppendLine();
             sb.AppendLine("SEROLOGICAL COMPARISON COVERAGE");
@@ -1090,7 +1094,8 @@ namespace HLAImputation.Services
 
             sb.AppendLine($"Reference: {AlleleToSerologyService.ReferenceFileName}");
 
-            sb.AppendLine("DQA1 serological concordance is limited by the reference table's available positive antigen assignments. Alleles without supported mappings are excluded from strict evaluation.");
+            // sb.AppendLine("DQA1 serological concordance is limited by the reference table's available positive antigen assignments. Alleles without supported mappings are excluded from strict evaluation.");
+            sb.AppendLine("Alleles with undefined serological equivalent in the reference table are excluded from concordance calculations.");
 
             return sb.ToString();
         }
@@ -1106,8 +1111,21 @@ namespace HLAImputation.Services
                 : "SAMPLE LEVEL PARTIAL SEROLOGICAL CONCORDANCE");
             sb.AppendLine();
 
-            foreach (string[] combination in SerologyQcCombinations)
+            // Include the six-locus strict serological combination without changing G-group QC.
+            var strictSerologyCombinations = SerologyQcCombinations.ToList();
+            strictSerologyCombinations.Insert(2,
+                new[] { "A", "B", "C", "DRB1", "DRB345", "DQB1" });
+            foreach (string[] combination in strictSerologyCombinations)
             {
+                // TEMP DISABLED: red-marked strict serology rows. Remove guard to restore.
+                string combinationKey = string.Join(",", combination);
+                if (strict && (
+                    combinationKey == "A,B,C,DRB1,DRB345,DQB1,DQA1" ||
+                    combinationKey == "A,B,C,DRB1,DRB345,DQB1,DQA1,DPB1,DPA1" ||
+                    combinationKey == "DRB1,DRB345,DQA1,DQB1" ||
+                    combinationKey == "DQA1,DQB1" ||
+                    combinationKey == "DPA1,DPB1"))
+                    continue;
                 int correct = 0, total = 0;
                 foreach (var sample in comparisons)
                 {

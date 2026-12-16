@@ -1,5 +1,4 @@
-﻿
-using ClosedXML.Excel;
+﻿using ClosedXML.Excel;
 using HLAImputation.Models;
 using HLAImputation.Services;
 using Microsoft.Win32;
@@ -169,7 +168,7 @@ namespace HLAImputation
             string serologyCsvPath = System.IO.Path.Combine(
                 AppDomain.CurrentDomain.BaseDirectory,
                 "Reference",
-                "Allele-to-serology reference 11202026.csv");
+                "Allele-to-serology reference_2008_holdsworth_exp_assigned.csv");
 
             try
             {
@@ -2116,6 +2115,7 @@ namespace HLAImputation
             bool inGGroup = false;
             bool skipOldGGroupSummary = false;
             bool skipTwoFieldNotes = false;
+            bool inStrictSerology = false;
 
             foreach (string original in lines)
             {
@@ -2303,6 +2303,23 @@ namespace HLAImputation
                     continue;
                 }
 
+                // Match the fixed-format QC layout in both UI and Excel.
+                if (line.Equals("SAMPLE LEVEL STRICT SEROLOGICAL CONCORDANCE",
+                    StringComparison.OrdinalIgnoreCase))
+                {
+                    inStrictSerology = true;
+                    output.Add("");
+                    output.Add(line);
+                    continue;
+                }
+                if (line.Equals("SEROLOGICAL COMPARISON COVERAGE",
+                    StringComparison.OrdinalIgnoreCase))
+                {
+                    inStrictSerology = false;
+                    output.Add("");
+                    output.Add(line);
+                    continue;
+                }
                 // Add spacing before table headings.
 
                 if (line.StartsWith(
@@ -2399,8 +2416,8 @@ namespace HLAImputation
             object sender,
             DataGridAutoGeneratingColumnEventArgs e)
         {
-            
-            
+
+
             // Manuscript release: hide unwanted result columns.
             var hiddenColumns = new HashSet<string>(
                 StringComparer.OrdinalIgnoreCase)
@@ -3183,6 +3200,18 @@ namespace HLAImputation
                     }
                 }
 
+                // Wrap the long QC reference note, matching the fixed workbook.
+                for (int qcRow = 2; qcRow <= lastQcRow; qcRow++)
+                {
+                    string qcLabel = wsQc.Cell(qcRow, 1).GetString().Trim();
+                    if (qcLabel.StartsWith(
+                        "DQA1 serological concordance is limited by",
+                        StringComparison.OrdinalIgnoreCase))
+                    {
+                        wsQc.Cell(qcRow, 1).Style.Alignment.WrapText = true;
+                        wsQc.Row(qcRow).Height = 45;
+                    }
+                }
                 // Keep the existing three-column layout.
 
                 wsQc.Column(1).Width = 58;

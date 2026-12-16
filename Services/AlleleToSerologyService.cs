@@ -97,11 +97,9 @@ namespace HLAImputation.Services
                         "Yes",
                         StringComparison.OrdinalIgnoreCase);
 
-                // Ignore zero-antigen rows; retain positive mappings
-                // for the same allele when available.
-                if (allele.Length == 0 ||
-                    antigen.Length == 0 ||
-                    antigen == "0")
+                // Known antigen 0 is a valid null assignment. Prior behavior disabled:
+                // if (allele.Length == 0 || antigen.Length == 0 || antigen == "0")
+                if (allele.Length == 0 || antigen.Length == 0)
                     continue;
 
                 AddMapping(_exact, allele, antigen, conflict);
@@ -183,9 +181,18 @@ namespace HLAImputation.Services
             if (fields.Length < 2)
                 return value;
 
-            return gene + "*" +
-                   fields[0] + ":" +
-                   fields[1];
+            // Preserve expression suffix when collapsing >2 fields.
+            string second = fields[1];
+            if (fields.Length > 2)
+            {
+                string last = fields[^1];
+                int suffixStart = last.Length;
+                while (suffixStart > 0 && char.IsLetter(last[suffixStart - 1]))
+                    suffixStart--;
+                if (suffixStart < last.Length)
+                    second += last[suffixStart..];
+            }
+            return gene + "*" + fields[0] + ":" + second;
         }
 
         public bool TryConvert(
@@ -221,7 +228,7 @@ namespace HLAImputation.Services
                 return false;
             }
 
-            // Zero-antigen rows were skipped during loading.
+            // Zero-antigen rows are retained during loading.
             // Exact unique positive assignments are allowed even when the
             // reference flags conflicts across their two-field family.
             // Fallbacks still require an unconflicted, unique assignment.
